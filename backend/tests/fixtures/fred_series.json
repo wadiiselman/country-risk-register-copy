@@ -1,0 +1,539 @@
+{
+ "SENBRASSMIMH": {
+  "series": {
+   "id": "SENBRASSMIMH",
+   "realtime_start": "2026-09-10",
+   "realtime_end": "2026-09-10",
+   "title": "Net Reserves by Months of Imported Goods and Services for Senegal",
+   "observation_start": "2000-01-01",
+   "observation_end": "2026-01-01",
+   "frequency": "Annual",
+   "frequency_short": "A",
+   "units": "Months",
+   "units_short": "Months",
+   "seasonal_adjustment": "Not Seasonally Adjusted",
+   "seasonal_adjustment_short": "NSA",
+   "last_updated": "2026-01-22 15:11:46-06",
+   "popularity": 6,
+   "notes": "Observations for the current and future years are projections.\n\nThe IMF provides these series as part of their Regional Economic Outlook (REO) reports. These reports discuss recent economic developments and prospects for countries in various regions. They also address economic policy developments that have affected economic performance in their regions and provide country-specific data and analysis.\n\nFor more information, please see the Regional Economic Outlook (https://www.imf.org/en/publications/reo) publications.\n\nCopyright \u00a9 2016, International Monetary Fund. Reprinted with permission. Complete terms of use and contact details are available here (http://www.imf.org/external/terms.htm)."
+  },
+  "observations": [
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2000-01-01",
+    "value": "2.52324544384609"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2001-01-01",
+    "value": "2.61540100406018"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2002-01-01",
+    "value": "2.90855600215017"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2003-01-01",
+    "value": "2.98397349099462"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2004-01-01",
+    "value": "4.44090952063607"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2005-01-01",
+    "value": "3.55819155168024"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2006-01-01",
+    "value": "2.94662077087905"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2007-01-01",
+    "value": "2.80838368045295"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2008-01-01",
+    "value": "3.66615124532135"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2009-01-01",
+    "value": "4.86521622676941"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2010-01-01",
+    "value": "3.83495967770869"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2011-01-01",
+    "value": "3.38594299499315"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2012-01-01",
+    "value": "3.41268259183738"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2013-01-01",
+    "value": "3.7096947816757"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2014-01-01",
+    "value": "3.91835941168352"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2015-01-01",
+    "value": "3.91404378665817"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2016-01-01",
+    "value": "2.50320374549264"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2017-01-01",
+    "value": "2.5317805816023"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2018-01-01",
+    "value": "3.23879780469857"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2019-01-01",
+    "value": "3.77601935264357"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2020-01-01",
+    "value": "3.02688138981659"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2021-01-01",
+    "value": "3.45269527929101"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2022-01-01",
+    "value": "3.12807946894398"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2023-01-01",
+    "value": "3.48298751036958"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2024-01-01",
+    "value": "3.28144620747169"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2025-01-01",
+    "value": "4.43079345773886"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2026-01-01",
+    "value": "4.54761375296505"
+   }
+  ]
+ },
+ "TUNFAFARUSD": {
+  "series": {
+   "id": "TUNFAFARUSD",
+   "realtime_start": "2026-09-10",
+   "realtime_end": "2026-09-10",
+   "title": "Gross International Reserves Held by Central Bank for Tunisia",
+   "observation_start": "2000-01-01",
+   "observation_end": "2025-01-01",
+   "frequency": "Annual",
+   "frequency_short": "A",
+   "units": "U.S. Dollars",
+   "units_short": "U.S. $",
+   "seasonal_adjustment": "Not Seasonally Adjusted",
+   "seasonal_adjustment_short": "NSA",
+   "last_updated": "2024-11-06 10:11:41-06",
+   "popularity": 3,
+   "notes": "Observations for the current and future years are projections.\n\nThe IMF provides these series as part of their Regional Economic Outlook (REO) reports. These reports discuss recent economic developments and prospects for countries in various regions. They also address economic policy developments that have affected economic performance in their regions and provide country-specific data and analysis.\n\nFor more information, please see the Regional Economic Outlook (https://www.imf.org/en/publications/reo) publications.\n\nCopyright \u00a9 2016, International Monetary Fund. Reprinted with permission. Complete terms of use and contact details are available here (http://www.imf.org/external/terms.htm)."
+  },
+  "observations": [
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2000-01-01",
+    "value": "1827767270.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2001-01-01",
+    "value": "1976956909.7"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2002-01-01",
+    "value": "2315500449.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2003-01-01",
+    "value": "2976902254.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2004-01-01",
+    "value": "4037497671.5"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2005-01-01",
+    "value": "4441406658.2"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2006-01-01",
+    "value": "6889255349.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2007-01-01",
+    "value": "7984081845.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2008-01-01",
+    "value": "8968591136.8"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2009-01-01",
+    "value": "10602113016.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2010-01-01",
+    "value": "9521973639.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2011-01-01",
+    "value": "7530942610.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2012-01-01",
+    "value": "8688245085.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2013-01-01",
+    "value": "7729110305.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2014-01-01",
+    "value": "7689522715.5"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2015-01-01",
+    "value": "7427852964.7"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2016-01-01",
+    "value": "5962142758.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2017-01-01",
+    "value": "5609504408.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2018-01-01",
+    "value": "5203964500.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2019-01-01",
+    "value": "7435156476.7"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2020-01-01",
+    "value": "9121644872.2"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2021-01-01",
+    "value": "8664319375.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2022-01-01",
+    "value": "7893303585.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2023-01-01",
+    "value": "9107260658.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2024-01-01",
+    "value": "8681053557.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2025-01-01",
+    "value": "7720290565.8"
+   }
+  ]
+ },
+ "TUNBMUSD": {
+  "series": {
+   "id": "TUNBMUSD",
+   "realtime_start": "2026-09-10",
+   "realtime_end": "2026-09-10",
+   "title": "Imports of Goods and Services for Tunisia",
+   "observation_start": "2000-01-01",
+   "observation_end": "2025-01-01",
+   "frequency": "Annual",
+   "frequency_short": "A",
+   "units": "U.S. Dollars",
+   "units_short": "U.S. $",
+   "seasonal_adjustment": "Not Seasonally Adjusted",
+   "seasonal_adjustment_short": "NSA",
+   "last_updated": "2024-11-06 10:11:41-06",
+   "popularity": 1,
+   "notes": "Observations for the current and future years are projections.\n\nThe IMF provides these series as part of their Regional Economic Outlook (REO) reports. These reports discuss recent economic developments and prospects for countries in various regions. They also address economic policy developments that have affected economic performance in their regions and provide country-specific data and analysis.\n\nFor more information, please see the Regional Economic Outlook (https://www.imf.org/en/publications/reo) publications.\n\nCopyright \u00a9 2016, International Monetary Fund. Reprinted with permission. Complete terms of use and contact details are available here (http://www.imf.org/external/terms.htm)."
+  },
+  "observations": [
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2000-01-01",
+    "value": "9289964859.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2001-01-01",
+    "value": "10516933592.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2002-01-01",
+    "value": "10324017631.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2003-01-01",
+    "value": "11802632344.9"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2004-01-01",
+    "value": "13982951504.1"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2005-01-01",
+    "value": "14853094571.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2006-01-01",
+    "value": "16732968952.5"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2007-01-01",
+    "value": "20930210778.9"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2008-01-01",
+    "value": "26690176935.5"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2009-01-01",
+    "value": "21201839562.9"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2010-01-01",
+    "value": "24474773951.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2011-01-01",
+    "value": "26143590290.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2012-01-01",
+    "value": "26588623942.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2013-01-01",
+    "value": "26847195794.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2014-01-01",
+    "value": "27155345677.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2015-01-01",
+    "value": "22457046242.4"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2016-01-01",
+    "value": "21672486857.9"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2017-01-01",
+    "value": "22672540948.3"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2018-01-01",
+    "value": "18660743520.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2019-01-01",
+    "value": "17647974918.6"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2020-01-01",
+    "value": "14554523041.9"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2021-01-01",
+    "value": "18215359290.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2022-01-01",
+    "value": "22534651445.0"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2023-01-01",
+    "value": "21862799806.8"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2024-01-01",
+    "value": "23132096320.8"
+   },
+   {
+    "realtime_start": "2026-09-10",
+    "realtime_end": "2026-09-10",
+    "date": "2025-01-01",
+    "value": "22996518504.7"
+   }
+  ]
+ }
+}

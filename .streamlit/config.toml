@@ -1,0 +1,15 @@
+# LIGHT is the default, deliberately.
+#
+# An earlier version set base="dark" here. That was a mistake: the request was
+# to improve the LAYOUT, and changing the palette answered a question nobody
+# asked. Dark is available from the Appearance toggle in the sidebar, which
+# also switches the Plotly templates so charts never mismatch the page - the
+# actual bug that made the app look broken (dark charts on a white page).
+[theme]
+base = "light"
+
+[server]
+headless = true
+
+[browser]
+gatherUsageStats = false

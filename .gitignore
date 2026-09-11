@@ -1,0 +1,30 @@
+# Environment variables
+.env
+.env.*
+!.env.example
+
+# Secrets
+*.key
+.streamlit/secrets.toml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.pytest_cache/
+
+# macOS
+.DS_Store
+
+# Reference files
+reference/*.xlsx
+schema_dump.sql
+
+schema_dump/
+
+# Local SQLite database - state, not source. Rebuild with db/bootstrap.py.
+data/
+*.db
+*.db-wal
+*.db-shm

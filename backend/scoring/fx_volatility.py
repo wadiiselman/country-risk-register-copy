@@ -41,6 +41,8 @@ import math
 import statistics
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+from backend.scoring.band_score import score_from_bands
+
 # Observations per year, by sampling frequency. Volatility annualises by the
 # SQUARE ROOT of this, never by the number itself - multiplying by 12 would
 # inflate every figure roughly threefold and push the whole register into the
@@ -109,6 +111,32 @@ def window_from_days(lookback_window_days: Optional[int],
     if frequency not in DAYS_PER_PERIOD:
         raise ValueError(f"unsupported frequency {frequency!r}")
     return max(1, int(round(lookback_window_days / DAYS_PER_PERIOD[frequency])))
+
+
+def window_for_period(rates: Sequence[Tuple[str, float]],
+                      lookback_window_days: Optional[int]) -> Optional[int]:
+    """The number of most recent returns that fall inside the lookback, in
+    CALENDAR days [fixed 2026-09-17].
+
+    window_from_days() converts days to a count with a fixed days-per-period,
+    and for DAILY that is 1: "1095 days" became 1,095 observations. A central
+    bank publishing every calendar day (Kenya, Egypt) does get three years;
+    one publishing on trading days (the CFA franc, Morocco, ~257 a year) got
+    1,095 trading days - more than four years. Senegal's "three-year"
+    volatility started in September 2022. Counting the observations dated
+    inside the window measures the same calendar span for every publisher.
+
+    A return belongs to the window when its END observation is dated after
+    (last date - lookback); the observation just before the first one anchors
+    it. None means "every observation", as for window_from_days.
+    """
+    if not lookback_window_days:
+        return None
+    dates = sorted(d for d, v in rates if v)
+    if not dates:
+        return None
+    cutoff = _shift_days(dates[-1], -int(lookback_window_days))
+    return max(1, sum(1 for d in dates if d > cutoff))
 
 
 def log_returns(rates: Sequence[Tuple[str, float]],
@@ -299,23 +327,13 @@ def score_volatility(volatility: Optional[float],
                      bands: List[Dict[str, Any]]) -> Optional[float]:
     """Volatility percentage -> the 1-5 score from the seeded band table.
 
-    Bounds are LOWER-INCLUSIVE, UPPER-EXCLUSIVE: exactly 5.0% belongs to the
-    5-10 band and to no other. An open boundary is how a value silently
-    scores twice, or not at all.
-
-    A NULL bound means unbounded on that side, which is how the seed
-    expresses "< 5%" and "> 25%".
+    Delegates to backend/scoring/band_score.py, which every scored indicator
+    now shares: bounds are LOWER-INCLUSIVE, UPPER-EXCLUSIVE, and a NULL bound
+    is unbounded, which is how the seed expresses "< 5%" and "> 25%". Two
+    copies of that rule is how two band tables come to disagree about which
+    side of a boundary belongs to which score.
     """
-    if volatility is None:
-        return None
-    for band in bands:
-        lower, upper = band.get("lower_bound"), band.get("upper_bound")
-        if lower is not None and volatility < lower:
-            continue
-        if upper is not None and volatility >= upper:
-            continue
-        return band["score"]
-    return None
+    return score_from_bands(volatility, bands)
 
 
 def load_bands(conn, methodology_version: str,

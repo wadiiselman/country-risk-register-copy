@@ -498,3 +498,37 @@ def test_splicing_two_levels_inflates_volatility():
 
 def test_choose_series_copes_with_nothing():
     assert choose_series({}, ["FRANKFURTER"]) == (None, [])
+
+
+# ---- The window is CALENDAR time, not a count of observations [fixed 2026-09-17]
+def _day_series(start, end, weekdays_only):
+    import datetime as dt
+    d, out = start, []
+    while d <= end:
+        if not weekdays_only or d.weekday() < 5:
+            out.append((d.isoformat(), 100.0 + (len(out) % 7)))
+        d += dt.timedelta(days=1)
+    return out
+
+
+def test_a_trading_day_series_gets_three_calendar_years_not_1095_observations():
+    import datetime as dt
+    from backend.scoring.fx_volatility import window_for_period
+    rates = _day_series(dt.date(2022, 1, 3), dt.date(2026, 9, 11), weekdays_only=True)
+    n = window_for_period(rates, 1095)
+    first_return_end = rates[-n][0]
+    assert first_return_end > "2023-09-12"          # inside the last 1095 days
+    assert rates[-n - 1][0] <= "2023-09-12"          # the day before anchors the first return
+    assert 770 < n < 790                             # about 261 trading days a year
+
+
+def test_a_calendar_day_series_gets_the_same_three_years():
+    import datetime as dt
+    from backend.scoring.fx_volatility import window_for_period
+    rates = _day_series(dt.date(2022, 1, 1), dt.date(2026, 9, 11), weekdays_only=False)
+    assert window_for_period(rates, 1095) == 1095
+
+
+def test_window_for_period_is_none_without_a_window():
+    from backend.scoring.fx_volatility import window_for_period
+    assert window_for_period([("2026-01-01", 1.0)], None) is None

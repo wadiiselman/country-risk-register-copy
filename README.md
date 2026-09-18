@@ -18,6 +18,8 @@ methodology says is derived is computed in code and tested, never typed by hand.
 - **Country Risk Profile** — everything about one market in seven sections: Overview,
   Sovereign risk rating, Reserves, Currency & trade risk, Governance, Expropriation,
   Repatriation. Each section opens with its score, followed by charts and details.
+- **Every table downloads as Excel** — styled, with a frozen header and a filter on
+  every column, carrying exactly what is on screen.
 - **Analyst input where no source exists** — edit any indicator, enter assessments, log
   expropriation events. Every entry records who, when and why.
 - **Change Log** — every analyst entry for a market, newest first, with one-click undo.
@@ -89,10 +91,22 @@ The complete rules, with every band table, are in **[SPEC.md, Part C](SPEC.md#pa
 backend/        ingestion (one module per source), scoring, database access, tests
 db/             schema.sql, seed.sql, bootstrap.py
 frontend/       app.py - the Streamlit dashboard
+references/     two input files run_setup.py imports (see below)
 .streamlit/     dashboard configuration
 requirements.txt, .env.example
 SPEC.md         stack, setup, engineering rules, scoring rules
 ```
+
+**`references/` holds two inputs no API provides**, and `run_setup.py` imports both:
+
+- `IMF_LIC_DSA_list_2026-03-31.pdf` - the IMF's published list of debt sustainability analyses.
+  A market with no current agency rating is scored on its risk of debt distress from this list.
+- `final/Repatriation_Risk_Africa_All_54_IMF_ArticleIV_final.xlsx` - the risk function's
+  repatriation assessment, which supplies the convertibility & transfer score. **Without it no
+  market has that score, and the composite needs all four dimensions** - so the dashboard would
+  show the dimensions but no composite. To replace it, save a newer revision under the same
+  name; the importer refuses a workbook whose scores disagree with its own bands, which catches
+  a copy saved without recalculating.
 
 ## Tests
 

@@ -12,7 +12,7 @@
 
 -- 1. Insert Countries
 -- The real 27-market register (SPEC.md §10), read directly from
--- the risk function's workbook, Register30_Country_Risk_v3.xlsx ("Country Scores" tab; not in this repository), via
+-- references/Register30_Country_Risk_v3.xlsx ("Country Scores" tab) via
 -- generate_register_seed.py, not hand-typed. ISO codes converted from the
 -- workbook's 2-letter codes to the 3-letter codes this schema and the
 -- World Bank ingestor require, via the standard ISO 3166-1 table (e.g.
@@ -117,6 +117,13 @@ INSERT INTO data_sources (code, name, base_url) VALUES
 -- It publishes S&P and Moody's only - NO Fitch - so every SPEC §3 selection
 -- derived from it is incomplete and is flagged as such. See SPEC.md §3.
 ('TRADING_ECONOMICS', 'TradingEconomics sovereign credit ratings (S&P, Moody''s)', 'https://tradingeconomics.com'),
+-- THEGLOBALECONOMY feeds sovereign_rating_observations like the row above,
+-- and is the only source here carrying FITCH - the third agency SPEC.md §3
+-- requires. 38 of the 54 markets have a table, 26 with Fitch, with history
+-- back to the 1990s. Ratings are month-precision ("5/2026"), stored as the
+-- first of the month. Scraped under the same terms as TradingEconomics:
+-- robots.txt allows it, the pages are server-rendered, use is local.
+('THEGLOBALECONOMY', 'TheGlobalEconomy sovereign credit ratings (S&P, Moody''s, Fitch)', 'https://www.theglobaleconomy.com'),
 -- IMF_IL is the International Liquidity dataflow of the IMF SDMX 3.0 API -
 -- the IFS reserves section. Chosen over IRFCL, which was tried first and
 -- rejected: IRFCL is the SDDS reserve-template and only 7 of this
@@ -247,9 +254,54 @@ INSERT INTO indicator_definitions (code, name, category) VALUES
 -- the three have a methodology_indicator_configs row (see section 6) or any
 -- methodology_indicator_bands rows (see section 7) - ingested and stored
 -- only, they cannot enter any composite until that decision is made.
+-- RESERVES_MONTHS_IMPORT_WDI [2026-09-17]: the series the Operating Reference
+-- names - World Bank WDI FI.RES.TOTL.MO, "total reserves in months of
+-- imports". DISPLAY ONLY. It has no methodology_indicator_configs row, so it
+-- cannot score, and its own indicator_code keeps it out of the priority that
+-- resolves RESERVES_MONTHS_IMPORT between Oxford and FRED.
+--
+-- It is a DIFFERENT MEASURE from Oxford's, not a second opinion: total
+-- reserves INCLUDING gold and SDRs over imports of goods AND services,
+-- against Oxford's foreign exchange over goods alone. Measured across the
+-- register on 2026-09-17: of the 33 markets both publish, 21 land in a
+-- different band - Ghana 1.64 against 6.93, Equatorial Guinea 0.01 against
+-- 7.33. Its vintages are also older: ten predate 2023 and four are from the
+-- 1990s, which is why the year is shown beside every figure and never
+-- dropped.
+('RESERVES_MONTHS_IMPORT_WDI', 'FX Reserves (Months of Import Cover, World Bank WDI)', 'Financial'),
 ('REGULATORY_QUALITY_WGI', 'Regulatory Quality - WGI Governance Score (0-100, absolute)', 'Political'),
 ('RULE_OF_LAW_WGI', 'Rule of Law - WGI Governance Score (0-100, absolute)', 'Political'),
-('POLITICAL_STABILITY_WGI', 'Political Stability - WGI Governance Score (0-100, absolute)', 'Political')
+('POLITICAL_STABILITY_WGI', 'Political Stability - WGI Governance Score (0-100, absolute)', 'Political'),
+-- WGI_GOVERNANCE_SCORE [2026-09-17]: the one band table the Operating Reference
+-- uses three times - political stability, regulatory quality and rule of law -
+-- so there is one set of governance thresholds, not three. Applied to the
+-- ABSOLUTE 0-100 score each of those three indicators already carries.
+('WGI_GOVERNANCE_SCORE', 'WGI absolute governance score (0-100), banded for the Operating Reference', 'Political'),
+-- FX_DEPRECIATION_3M [2026-09-17]: the worst rolling three-month depreciation
+-- against the USD in the last 12 months, % of value lost. DERIVED at read
+-- time from FX_RATE_USD (backend/scoring/depreciation.py), never stored -
+-- this definition exists to carry its band table.
+('FX_DEPRECIATION_3M', 'Worst rolling 3-month depreciation vs USD, last 12 months (% of value lost, derived)', 'Financial'),
+('FX_DEPRECIATION_36M', 'Cumulative 36-month depreciation vs USD (% of value lost, derived)', 'Financial'),
+-- Dimension K, convertibility and transfer [2026-09-17]. Recorded as TWO
+-- judgements on the same written rubric plus one fact; K itself is derived
+-- (backend/scoring/convertibility.py) - the weaker judgement, capped at 4
+-- where entry registration is required. Stored in analyst_assessments, so
+-- every entry is on the Change Log and can be undone like any other.
+('CONVERTIBILITY_JUDGEMENT', 'Convertibility - ability to convert local currency into hard currency (rubric 1-5)', 'Financial'),
+('TRANSFER_JUDGEMENT', 'Transfer - ability to transfer the proceeds out (rubric 1-5)', 'Financial'),
+('ENTRY_REGISTRATION', 'Central bank registration at entry required as a precondition of repatriation (1 = yes, 0 = no)', 'Financial'),
+-- The repatriation risk assessment [decision 2026-09-17]: its 1-5 Risk Score
+-- stands for dimension K. Imported by backend/imports/repatriation_sheet.py
+-- as analyst assessments, so it is on the Change Log and can be undone.
+('REPATRIATION_RISK_SCORE', 'Repatriation risk score (1-5) from the repatriation risk assessment - used as convertibility & transfer', 'Financial'),
+-- A named event overriding the computed trend (Operating Reference section 6):
+-- value Improving / Stable / Deteriorating, the event in the justification,
+-- the event date as the as-of date.
+('TREND_OVERRIDE', 'Trend override for a named event (coup, new exchange control, sanctions lifted)', 'Political'),
+-- IMF LIC-DSA risk of external debt distress [2026-09-17], imported from the IMF's
+-- published list by backend/imports/lic_dsa.py. Operating Reference rule 2.
+('LIC_DSA_RISK', 'IMF LIC-DSA risk of external debt distress (Low / Moderate / High / In debt distress)', 'Political')
 ON CONFLICT (code) DO NOTHING;
 
 -- FRED indicators [2026-09-10]. Separate codes, deliberately.
@@ -353,6 +405,13 @@ ON CONFLICT (code) DO NOTHING;
 INSERT INTO source_indicator_mappings (source_code, indicator_code, source_indicator_code, frequency, unit, source_params, priority) VALUES
 ('WORLD_BANK', 'GDP_GROWTH', 'NY.GDP.MKTP.KD.ZG', 'ANNUAL', '%', NULL, 100),
 ('WORLD_BANK', 'INFLATION', 'FP.CPI.TOTL.ZG', 'ANNUAL', '%', NULL, 100),
+-- DateRange reaches back to 1990 for this series alone: several African
+-- economies last reported reserve cover in the 1990s, and the default
+-- 2020-2026 window would return nothing for them - which reads as "no
+-- data" when the truth is "the latest figure is from 1994". A source's
+-- staleness has to be visible, not filtered out.
+('WORLD_BANK', 'RESERVES_MONTHS_IMPORT_WDI', 'FI.RES.TOTL.MO', 'ANNUAL', 'months',
+ '{"DateRange": "1990:2026"}', 100),
 ('WORLD_BANK_WGI', 'REGULATORY_QUALITY_WGI', 'GOV_WGI_RQ.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
 ('WORLD_BANK_WGI', 'RULE_OF_LAW_WGI', 'GOV_WGI_RL.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
 ('WORLD_BANK_WGI', 'POLITICAL_STABILITY_WGI', 'GOV_WGI_PV.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
@@ -879,6 +938,214 @@ INSERT INTO methodology_indicator_configs
 ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
     lookback_window_days = EXCLUDED.lookback_window_days;
 
+-- Reserves cover BANDS - Operating Reference v1.0, 16 September 2026
+-- [replaces the 8/6/4/2 table seeded 2026-09-14]:
+--
+--     6 and above = 5 | 4 to under 6 = 4 | 3 to under 4 = 3
+--     2 to under 3 = 2 | under 2 = 1
+--
+-- Same convention as the volatility bands above: lower-inclusive,
+-- upper-exclusive, NULL = unbounded, so exactly 6.00 months scores 5 and only
+-- 5 - which is also how the Operating Reference states it in words ("4 to
+-- under 6"), so the table and the document agree by construction.
+--
+-- The DELETE below is deliberate and must stay. Bands are upserted BY BOUND,
+-- so replacing a table with one whose bounds differ would leave the old rows
+-- beside the new ones and a value would match whichever came first, scoring
+-- against a table nobody can see. Re-stating the whole table each bootstrap
+-- is what keeps it authoritative.
+--
+-- These are NOT the SPEC section 5 grid, which crosses reserve cover with FX
+-- convertibility and is what the FX-regime dimension still scores. This table
+-- scores the Reserves section alone and enters no composite yet: the whole
+-- composite methodology is being restructured, with the indicators separated
+-- out, and these bands join it then.
+--
+-- There is deliberately no 0 row. "No figure from any source" is the absence
+-- of a measurement rather than a low one, so the dashboard shows it as the
+-- no-data state; a 0 in the table would also break the register's 1-5 scale.
+-- The supervisor's own run shows why that matters: fourteen currency-union
+-- rows there carry a literal 0 where the union figure has not been entered,
+-- and every one of them scores 1 - the worst band - from a placeholder.
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000002';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000002', NULL, 2.0, NULL, 1.0),
+('b0000000-0000-0000-0000-000000000002',  2.0, 3.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000002',  3.0, 4.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000002',  4.0, 6.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000002',  6.0, NULL, NULL, 5.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+DO UPDATE SET score = EXCLUDED.score;
+
+
+-- Sovereign fallback freshness [2026-09-14]. How old Oxford's own rating
+-- figure may be before it stops standing in for a missing agency rating.
+--
+-- 730 days, matching the reserves gate above and for the same reason:
+-- Oxford's annual series are published a year or more behind, so a 12-month
+-- gate would refuse almost all of them, while no gate at all scores markets
+-- from figures that have aged out entirely - Algeria's latest MEASURED CREDR
+-- is 2020, Libya and Sudan 2016. Refusing an agency rating for being over a
+-- year old and then scoring from a six-year-old Oxford number is the defect
+-- this register exists to prevent. Tighten it here; nothing in Python
+-- assumes the number.
+INSERT INTO methodologies (version, name) VALUES
+('v1.3.0-sovereign-fallback-draft', 'Oxford sovereign fallback, freshness gate')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000003', 'v1.3.0-sovereign-fallback-draft', 'SOVEREIGN_RATING_CREDR', 1.0, 730, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    lookback_window_days = EXCLUDED.lookback_window_days;
+
+-- Governance BANDS - Operating Reference v1.0, 16 September 2026:
+--
+--     75 and above = 5 | 50 to under 75 = 4 | 30 to under 50 = 3
+--     15 to under 30 = 2 | under 15 = 1
+--
+-- One table, applied to political stability, regulatory quality and rule of
+-- law alike, as the Operating Reference specifies - and applied to the
+-- ABSOLUTE 0-100 governance score the World Bank publishes since its 2025 WGI
+-- revision [decision 2026-09-17]. That score measures a country's LEVEL of
+-- governance on a fixed scale, anchored between two constructed benchmark
+-- countries; it is ingested raw from GOV_WGI_*.SC (source 3) and was checked
+-- identical to a fresh API pull for all 54 markets on all three indicators.
+--
+-- Two properties of that scale follow from its construction and are worth
+-- knowing when reading scores: no real economy reaches the worst benchmark, so
+-- in the 2024 release nobody in the world scores under 15 (the lowest is 18.9)
+-- and band 1 is empty; and the register's markets sit mostly in bands 3 and 4.
+-- A percentile rank was built as an alternative and removed by decision - the
+-- World Bank no longer publishes one, and the scale chosen is its own.
+--
+-- Own draft version, so nothing enters a composite until the composite formula
+-- itself is rebuilt. The DELETE keeps the table authoritative - see the
+-- reserves bands above for why.
+INSERT INTO methodologies (version, name) VALUES
+('v1.4.0-governance-draft', 'WGI governance bands, not yet scored')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+-- 730 days is the Operating Reference's own vintage rule: "where the latest
+-- vintage of a source is more than two years old at the review date, mark the
+-- input stale". WGI publishes annually each September.
+('b0000000-0000-0000-0000-000000000005', 'v1.4.0-governance-draft', 'WGI_GOVERNANCE_SCORE', 1.0, 730, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    lookback_window_days = EXCLUDED.lookback_window_days;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000005';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000005', NULL, 15.0, NULL, 1.0),
+('b0000000-0000-0000-0000-000000000005', 15.0, 30.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000005', 30.0, 50.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000005', 50.0, 75.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000005', 75.0, NULL, NULL, 5.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+DO UPDATE SET score = EXCLUDED.score;
+
+-- Depreciation BANDS - Operating Reference v1.0, 16 September 2026:
+--
+--     under 2% = 5 | 2% to under 5% = 4 | 5% to under 10% = 3
+--     10% to under 20% = 2 | 20% and above = 1
+--
+-- Applied to the WORST rolling three-month depreciation against the USD in the
+-- last 12 months, measured as the share of value the currency LOST, from
+-- month-end rates of one source (Frankfurter, the IMF monthly official rate as
+-- fallback) [decisions 2026-09-17]. Appreciation reads negative and scores 5.
+--
+-- lookback_window_days = 365 is the document's "last 12 months": the windows
+-- scored are those ENDING in the twelve complete months up to the latest one
+-- held. The three-month window length itself is DEPRECIATION_WINDOW_MONTHS in
+-- frontend/app.py, beside the document it comes from.
+--
+-- Own draft version, so nothing enters a composite until the composite formula
+-- is rebuilt - where this becomes half of dimension J. The DELETE keeps the
+-- table authoritative, as for the reserves bands above.
+INSERT INTO methodologies (version, name) VALUES
+('v1.5.0-depreciation-draft', 'FX depreciation bands, not yet scored')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000006', 'v1.5.0-depreciation-draft', 'FX_DEPRECIATION_3M', 1.0, 365, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    lookback_window_days = EXCLUDED.lookback_window_days;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000006';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000006', NULL, 2.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000006', 2.0, 5.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000006', 5.0, 10.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000006', 10.0, 20.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000006', 20.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+DO UPDATE SET score = EXCLUDED.score;
+
+-- Cumulative THIRTY-SIX-MONTH depreciation - the supervisor's table 3b
+-- [2026-09-17]: below 0 = 5, below 15 = 4, below 30 = 3, below 60 = 2, 60 and
+-- above = 1. % of value lost between the month-end rate 36 complete months back
+-- and the latest complete month-end, on the same single series as the 3-month
+-- measure. "Below 0" is appreciation. It is one of the three measures averaged
+-- into the currency sub-score (backend/scoring/operating_reference.py), with the
+-- 3-month depreciation and the three-year volatility (b...001).
+INSERT INTO methodologies (version, name) VALUES
+('v1.7.0-depreciation-36m-draft', 'Cumulative 36-month depreciation bands')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000008', 'v1.7.0-depreciation-36m-draft', 'FX_DEPRECIATION_36M', 1.0, 1095, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    lookback_window_days = EXCLUDED.lookback_window_days;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000008';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000008', NULL, 0.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000008', 0.0, 15.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000008', 15.0, 30.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000008', 30.0, 60.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000008', 60.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+DO UPDATE SET score = EXCLUDED.score;
+
+-- Dimension K RUBRIC - Operating Reference v1.0, 16 September 2026, verbatim.
+-- One rubric, used for both judgements; K is the weaker of the two.
+INSERT INTO judgement_rubrics (rubric_code, level, descriptor) VALUES
+('CONVERTIBILITY_TRANSFER', 5, 'No restriction on dividends, capital, interest or fees. No approval step. Hard currency freely available.'),
+('CONVERTIBILITY_TRANSFER', 4, 'Routine repatriation, registration formalities only. No queue, no backlog, no rationing.'),
+('CONVERTIBILITY_TRANSFER', 3, 'Reliable but documentation-heavy, central bank authorisation required. Delays in weeks. Hard currency generally obtainable.'),
+('CONVERTIBILITY_TRANSFER', 2, 'Delays in months, queuing or quantitative limits, or rationed hard currency. Structuring required to achieve exit.'),
+('CONVERTIBILITY_TRANSFER', 1, 'Effectively blocked or subject to case-by-case political approval, or chronic hard currency scarcity. Proceeds may be trapped.')
+ON CONFLICT (rubric_code, level) DO UPDATE SET descriptor = EXCLUDED.descriptor;
+
+-- Expropriation precedent WINDOW - Operating Reference v1.0, rule 5: "within
+-- 25 years". 9131 days is 25 calendar years. Set to ten years on 2026-09-18 and
+-- put back the same day [user], so the register follows the document again: a
+-- precedent between ten and twenty-five years old counts, which matters for the
+-- takings of the 2000s that are still the reason some markets carry a flag. The
+-- dashboard reads the window back as years and the count subtracts calendar
+-- years, so leap days never shift the edge. Own draft version: the flag's cap on
+-- the composite (2.5) arrives with the formula.
+INSERT INTO methodologies (version, name) VALUES
+('v1.6.0-expropriation-draft', 'Expropriation precedent window, not yet scored')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000007', 'v1.6.0-expropriation-draft', 'EXPROPRIATION_RISK', 1.0, 9131, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    lookback_window_days = EXCLUDED.lookback_window_days;
+
 
 -- 8. Insert Tier Thresholds
 --
@@ -916,24 +1183,115 @@ DELETE FROM tier_thresholds
 WHERE methodology_version = 'v1.0.0-draft'
   AND tier_name NOT IN ('Severe', 'High risk', 'Moderate', 'Good', 'Excellent');
 
-INSERT INTO tier_thresholds (methodology_version, tier_name, lower_bound, upper_bound) VALUES
-('v1.0.0-draft', 'Severe', 1.0, 1.5),
-('v1.0.0-draft', 'High risk', 1.6, 2.5),
-('v1.0.0-draft', 'Moderate', 2.6, 3.4),
-('v1.0.0-draft', 'Good', 3.5, 4.4),
-('v1.0.0-draft', 'Excellent', 4.5, 5.0)
+-- Composite BANDS - Operating Reference v1.0, 16 September 2026 [replaces the
+-- five-band table with "Severe" on 2026-09-17]:
+--
+--     O = IFS(N >= 4.5, "Excellent", N >= 3.5, "Good", N >= 2.6, "Moderate",
+--             TRUE, "High risk")
+--
+-- FOUR bands. The old fifth, "Severe" (1.0-1.5), is not a band in the Operating
+-- Reference: a composite at or below 1.5 is the "ExCo pre-approval" APPETITE
+-- TIER, a process consequence built with the trend, not a label here.
+--
+-- Ranges are inclusive at both ends in tenths (the lookup is lower <= N <=
+-- upper), which is exactly "at or above" because the composite is rounded to
+-- one decimal - by the engine now, and by the Operating Reference's own
+-- ROUND(AVERAGE(I:L), 1).
+--
+-- The DELETE is required: tier_thresholds upserts by name, so a band dropped
+-- from this list would otherwise stay in the database and keep matching.
+--
+-- They belong to the OPERATING REFERENCE methodology [2026-09-17, step 6]:
+-- the composite is N = MIN(ROUND(AVERAGE(I:L), 1), 2.5 if a valid flag),
+-- computed by backend/scoring/operating_reference.py from the inputs
+-- backend/operating_reference_inputs.py gathers. The dashboard scores with the
+-- newest methodology that HAS tier thresholds, so moving the bands here is
+-- what replaces the six-input weighted average - v1.0.0-draft keeps its
+-- configs and band tables (the sovereign and regulatory label bands are still
+-- read from it) and its stored composites stay on the record, but it no
+-- longer has bands and is no longer offered. [Decision: "replace the current
+-- composite directly".]
+INSERT INTO methodologies (version, name) VALUES
+('v2.0.0-operating-reference', 'Operating Reference v1.0 - four dimensions, equally weighted, expropriation cap')
+ON CONFLICT (version) DO NOTHING;
+
+DELETE FROM tier_thresholds WHERE methodology_version = 'v1.0.0-draft';
+DELETE FROM tier_thresholds WHERE methodology_version = 'v2.0.0-operating-reference';
+
+INSERT INTO tier_thresholds (methodology_version, tier_name, lower_bound, upper_bound, qualitative_assessment) VALUES
+('v2.0.0-operating-reference', 'High risk', 1.0, 2.5,
+ 'Severe country risk. IC notification, enhanced structuring and political risk insurance consideration before commitment.'),
+('v2.0.0-operating-reference', 'Moderate', 2.6, 3.4,
+ 'Material country risk. Standard process with a country risk annex; FX and repatriation assessment required.'),
+('v2.0.0-operating-reference', 'Good', 3.5, 4.4,
+ 'Contained country risk. Standard investment process; monitor at the normal cycle.'),
+('v2.0.0-operating-reference', 'Excellent', 4.5, 5.0,
+ 'Low country risk. Standard investment process; no country-driven structuring required.')
 ON CONFLICT (methodology_version, tier_name) DO UPDATE SET
     lower_bound = EXCLUDED.lower_bound,
-    upper_bound = EXCLUDED.upper_bound;
+    upper_bound = EXCLUDED.upper_bound,
+    qualitative_assessment = EXCLUDED.qualitative_assessment;
 
+
+-- TREND and APPETITE TIERS - Operating Reference v1.0, sections 6 and 7
+-- [2026-09-17]. The trend is a twelve-month overlay with three markers; it
+-- never moves the composite, and its only mechanical effect is to move a
+-- High risk country into Enhanced monitoring.
+INSERT INTO methodology_parameters (methodology_version, name, value, description) VALUES
+('v2.0.0-operating-reference', 'TREND_WINDOW_DAYS', 365,
+ 'Twelve-month overlay: each marker compares today with this many days ago'),
+('v2.0.0-operating-reference', 'TREND_RESERVE_CHANGE_MONTHS', 1,
+ 'Marker 2: a change in reserve cover of MORE than this many months moves the marker'),
+('v2.0.0-operating-reference', 'TREND_DEPRECIATION_BREACH_PCT', 10,
+ 'Marker 3: a worst rolling three-month depreciation ABOVE this is a breach'),
+('v2.0.0-operating-reference', 'RATING_CURRENT_MONTHS', 36,
+ 'Rule 2: a sovereign rating is current if an agency acted within this many months; otherwise the LIC-DSA, otherwise political stability alone')
+ON CONFLICT (methodology_version, name) DO UPDATE SET
+    value = EXCLUDED.value, description = EXCLUDED.description;
+
+-- LIC-DSA risk to score - Operating Reference Lookups table 9 [2026-09-17].
+INSERT INTO methodologies (version, name) VALUES
+('v1.8.0-lic-dsa-draft', 'LIC-DSA risk of debt distress bands (rule 2)')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000009', 'v1.8.0-lic-dsa-draft', 'LIC_DSA_RISK', 1.0, 1095, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO NOTHING;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000009';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000009', NULL, NULL, 'Low', 4.0),
+('b0000000-0000-0000-0000-000000000009', NULL, NULL, 'Moderate', 3.0),
+('b0000000-0000-0000-0000-000000000009', NULL, NULL, 'High', 2.0),
+('b0000000-0000-0000-0000-000000000009', NULL, NULL, 'In debt distress', 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+DO UPDATE SET score = EXCLUDED.score;
+
+INSERT INTO outlook_ranks (outlook, rank) VALUES
+('Positive', 3), ('Stable', 2), ('None', 2), ('Negative', 1), ('Watch negative', 0)
+ON CONFLICT (outlook) DO UPDATE SET rank = EXCLUDED.rank;
+
+DELETE FROM appetite_tiers WHERE methodology_version = 'v2.0.0-operating-reference';
+INSERT INTO appetite_tiers (methodology_version, tier_name, sort_order, max_composite, requires_trend, description) VALUES
+('v2.0.0-operating-reference', 'ExCo pre-approval', 1, 1.5, NULL,
+ 'Composite at or below the ExCo ceiling: pre-approval by ExCo before any commitment.'),
+('v2.0.0-operating-reference', 'Enhanced monitoring', 2, 2.5, 'Deteriorating',
+ 'High risk and deteriorating: enhanced monitoring.'),
+('v2.0.0-operating-reference', 'High risk - IC notification', 3, 2.5, NULL,
+ 'High risk: IC notification.'),
+('v2.0.0-operating-reference', 'Standard', 4, 5.0, NULL,
+ 'Standard investment process.');
 
 -- 9-11. Register data transcribed from the source workbook (SPEC.md §2-§7
 -- dimension scores, FX volatility proxy, expropriation flags).
 --
--- Generated by a one-off extraction script from the risk function's
--- workbook (neither is in this repository) - not hand-typed, so every
--- value is directly traceable to a workbook cell. Do not hand-edit the
--- values below; regenerate from the workbook instead.
+-- Generated by generate_register_seed.py (scratchpad, not part of the
+-- repo) from references/Register30_Country_Risk_v3.xlsx - not hand-typed,
+-- so every value is directly traceable to a workbook cell. Do not hand-
+-- edit the values below; regenerate from the workbook instead.
 --
 -- Every row's justification/notes contains an explicit marker: this is
 -- TRANSCRIBED FROM THE WORKBOOK, NOT COMPUTED OR RE-DERIVED BY THIS
@@ -985,87 +1343,87 @@ ON CONFLICT (methodology_version, tier_name) DO UPDATE SET
 DELETE FROM analyst_assessments WHERE indicator_code = 'RESERVES_MONTHS_IMPORT';
 
 INSERT INTO analyst_assessments (id, country_code, indicator_code, as_of_date, value, justification, analyst_id) VALUES
-('d4ac7653-2f15-5608-9e20-e866f573169a', 'DZA', 'SOVEREIGN_RISK', '2026-06-01', 'NA', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('095bb56e-0cc1-50cd-9052-eb61bab633ad', 'DZA', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('a52ca4c4-55ab-5b79-8d19-ac8e9bc33ba1', 'DZA', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('efc88f66-6b16-54c9-ac52-e51364754c0b', 'BEN', 'SOVEREIGN_RISK', '2026-06-01', 'B+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('8bb77315-0561-5354-a69e-0129847b60cf', 'BEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('a8728d54-d521-53a9-be78-57f2224fb03b', 'BEN', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('37631367-7c3f-5a77-94da-87c27b583c2a', 'BWA', 'SOVEREIGN_RISK', '2026-06-01', 'BBB', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('79ff106d-10dd-504c-95b2-05b80b683238', 'BWA', 'REGULATORY_RISK', '2026-06-01', 'Low', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c7cc5c73-dbc0-5cf0-808d-0352a273d11c', 'BWA', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('eda9df02-5837-5537-bb03-a7ecc91c3eb5', 'BFA', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ed009bc3-7349-5986-bb64-31733345d0bf', 'BFA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ae75757b-27b7-5e41-9eb3-1ffb24822a07', 'BFA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('9ae67557-a5c0-5b96-b216-9e121a6647ed', 'CMR', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c56c84f5-9bd6-56c8-94c4-79eaac6b79a2', 'CMR', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('79f74d35-cbb1-56d0-848d-6c490f00265b', 'CMR', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('918cdb8a-938e-50dc-99a5-8581e831c7a5', 'CIV', 'SOVEREIGN_RISK', '2026-06-01', 'BB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('099f6ccc-2c16-56c2-9ce2-86bda35717e8', 'CIV', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('182af375-963b-5796-a395-6ad6c13e2417', 'CIV', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('910da5ed-5961-5611-b96c-4e3e6da7934d', 'COD', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('604eb276-29a5-525c-ac04-5a7293f0bae0', 'COD', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d5d4675f-02ff-55d4-9f87-f423e0c7e964', 'COD', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('1cc1a339-8f89-582d-a8f7-250895f5cb6d', 'EGY', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d2d9dc9d-5d3f-5ac8-84e6-641719c708d4', 'EGY', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('da870745-170e-5415-9e12-8cfc9cdafec2', 'EGY', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ccede3cf-6a49-54f3-94b3-e910d8a39ba6', 'ETH', 'SOVEREIGN_RISK', '2026-06-01', 'SD', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('0922deaa-89ef-5578-8ed9-4f9ab961b993', 'ETH', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('55c1335c-7df6-5fc2-89dd-cad57d3032e5', 'ETH', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ecf1670d-af7d-52cd-8f06-16b87d8b9c6c', 'GHA', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c285f42f-e901-5f08-9b0e-d39f6caa6607', 'GHA', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c07de674-6c7f-59be-ba12-5b8dc6fc264f', 'GHA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('fcd87435-039d-58a4-9418-e81a1f9ac1ca', 'KEN', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('1687f6c3-02fc-5e03-a7ad-322aa4d16c48', 'KEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('93c2155b-5ca6-5961-af2d-551669ca1778', 'KEN', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('a4d69527-517f-5ac9-a8f6-4c84b828ac1c', 'MDG', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('b2e1a63f-fe7d-5a6b-acfc-0c4e5baa68ee', 'MDG', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('0ba44824-a25b-5cee-9efa-3f68e4cb3729', 'MDG', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('3d2ba47a-9902-5366-a46b-607370f8f214', 'MLI', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('5298d55f-0265-546b-9168-1e365f1722df', 'MLI', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('258863ef-725a-553a-bbe0-5a4052bdc39a', 'MLI', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('1631920b-cb1b-5aa5-94b2-392f6f9f5948', 'MUS', 'SOVEREIGN_RISK', '2026-06-01', 'BBB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('cbde3fa9-9e36-5e48-8c4b-b75d82c98fcb', 'MUS', 'REGULATORY_RISK', '2026-06-01', 'Low', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c139ddbf-6d59-56d0-9321-9d330bd2c8b5', 'MUS', 'TRANSFER_REPATRIATION', '2026-06-01', '5', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('413b8b5c-70db-5fec-9f80-b231e97f0884', 'MAR', 'SOVEREIGN_RISK', '2026-06-01', 'BB+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('7923c439-dc34-52aa-ab13-447a1378c323', 'MAR', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('2c2be510-6a14-5c40-addd-30567787d427', 'MAR', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('a56c8d4c-aff5-5108-8727-f148eb7cd854', 'MOZ', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('762f08ad-9d3f-5e86-ac76-7e2b058bac7a', 'MOZ', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('b468a653-6425-55e0-aa38-629ddd3087bd', 'MOZ', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d84b8316-ffce-545c-90c7-9a3bceedba1a', 'NAM', 'SOVEREIGN_RISK', '2026-06-01', 'BB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('0a7ffd75-08f4-504b-93cb-1f0dc862832a', 'NAM', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('8ebd0476-c861-5ae0-9458-d5965a1725f9', 'NAM', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('467ebdaf-1c6e-585e-8dc2-fd50a29676a1', 'NGA', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('40de5d52-a9f5-522c-9bd7-d87d4afd30f1', 'NGA', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d06ed8ef-ac0d-523f-8bdb-d776012eb0a5', 'NGA', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('35aa9a78-5c90-5f46-a41f-49e4ea20e71e', 'RWA', 'SOVEREIGN_RISK', '2026-06-01', 'B', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ad6f28f5-d322-58e4-862d-00d5a1a0f2a6', 'RWA', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('2645777a-cdc6-5627-9aa6-de16d8cdcd43', 'RWA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('c8f5e2e5-d22a-5ef3-90bd-697c7f109bc8', 'SEN', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ee795eaa-01bc-533b-be44-27808c5a26e5', 'SEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d4676e06-483a-5f3d-a076-e9886027fd29', 'SEN', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('33c94785-dec1-516f-8077-d0b5efeed308', 'ZAF', 'SOVEREIGN_RISK', '2026-06-01', 'BB', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('b69fc957-b98b-5e99-b96f-2336e06c240e', 'ZAF', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ad36e613-18ec-5006-a53d-aea3ee3bd7d5', 'ZAF', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('fdd83044-8901-51ef-a6f8-979aa2f1be1c', 'TZA', 'SOVEREIGN_RISK', '2026-06-01', 'B+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('16005500-73d8-57e9-8c3c-5f4ecceaf65a', 'TZA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('79a9f7c9-dbd0-58cb-bb76-9bb6f9dd9fc3', 'TZA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d8b17b3e-c625-5d37-a5e5-5ea96e74fadd', 'TGO', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('e294e7ac-acd7-51d6-8796-07f288e83f54', 'TGO', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('31f2a809-cede-5fca-ae13-858f97ea2b00', 'TGO', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('06a1a7b8-4fbd-5d53-94ef-657eb4122638', 'TUN', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('97ae10cf-2e21-547a-b3e1-3ebd9c9a6c45', 'TUN', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('53f77ee3-6f64-5eff-b48e-a8d490003ef7', 'TUN', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('17c1db77-a424-5adf-80fc-e37f198b5893', 'UGA', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('d65559ae-b5eb-5640-a84e-8ee01b7112ff', 'UGA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('ba1e5f77-b87d-5485-aaf9-eda29c5121e5', 'UGA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('04f17f21-61c8-5f4c-b612-b4ce73011939', 'ZMB', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('33d0be53-2718-5b83-9557-5fbb01f1d828', 'ZMB', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('aa6bece1-ba0b-5c30-9333-af7feaffca39', 'ZMB', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('4df65ab6-decf-5dbe-b077-7f76a2fac8a5', 'ZWE', 'SOVEREIGN_RISK', '2026-06-01', 'NA', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('fac079a2-15d1-5a0f-b804-863daa912fc4', 'ZWE', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000'),
-('60b505cd-cfdb-5db4-84ad-239621eafa97', 'ZWE', 'TRANSFER_REPATRIATION', '2026-06-01', '1', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '00000000-0000-0000-0000-000000000000')
+('d4ac7653-2f15-5608-9e20-e866f573169a', 'DZA', 'SOVEREIGN_RISK', '2026-06-01', 'NA', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('095bb56e-0cc1-50cd-9052-eb61bab633ad', 'DZA', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('a52ca4c4-55ab-5b79-8d19-ac8e9bc33ba1', 'DZA', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('efc88f66-6b16-54c9-ac52-e51364754c0b', 'BEN', 'SOVEREIGN_RISK', '2026-06-01', 'B+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('8bb77315-0561-5354-a69e-0129847b60cf', 'BEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('a8728d54-d521-53a9-be78-57f2224fb03b', 'BEN', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('37631367-7c3f-5a77-94da-87c27b583c2a', 'BWA', 'SOVEREIGN_RISK', '2026-06-01', 'BBB', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('79ff106d-10dd-504c-95b2-05b80b683238', 'BWA', 'REGULATORY_RISK', '2026-06-01', 'Low', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c7cc5c73-dbc0-5cf0-808d-0352a273d11c', 'BWA', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('eda9df02-5837-5537-bb03-a7ecc91c3eb5', 'BFA', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ed009bc3-7349-5986-bb64-31733345d0bf', 'BFA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ae75757b-27b7-5e41-9eb3-1ffb24822a07', 'BFA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('9ae67557-a5c0-5b96-b216-9e121a6647ed', 'CMR', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c56c84f5-9bd6-56c8-94c4-79eaac6b79a2', 'CMR', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('79f74d35-cbb1-56d0-848d-6c490f00265b', 'CMR', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('918cdb8a-938e-50dc-99a5-8581e831c7a5', 'CIV', 'SOVEREIGN_RISK', '2026-06-01', 'BB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('099f6ccc-2c16-56c2-9ce2-86bda35717e8', 'CIV', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('182af375-963b-5796-a395-6ad6c13e2417', 'CIV', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('910da5ed-5961-5611-b96c-4e3e6da7934d', 'COD', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('604eb276-29a5-525c-ac04-5a7293f0bae0', 'COD', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d5d4675f-02ff-55d4-9f87-f423e0c7e964', 'COD', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('1cc1a339-8f89-582d-a8f7-250895f5cb6d', 'EGY', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d2d9dc9d-5d3f-5ac8-84e6-641719c708d4', 'EGY', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('da870745-170e-5415-9e12-8cfc9cdafec2', 'EGY', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ccede3cf-6a49-54f3-94b3-e910d8a39ba6', 'ETH', 'SOVEREIGN_RISK', '2026-06-01', 'SD', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('0922deaa-89ef-5578-8ed9-4f9ab961b993', 'ETH', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('55c1335c-7df6-5fc2-89dd-cad57d3032e5', 'ETH', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ecf1670d-af7d-52cd-8f06-16b87d8b9c6c', 'GHA', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c285f42f-e901-5f08-9b0e-d39f6caa6607', 'GHA', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c07de674-6c7f-59be-ba12-5b8dc6fc264f', 'GHA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('fcd87435-039d-58a4-9418-e81a1f9ac1ca', 'KEN', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('1687f6c3-02fc-5e03-a7ad-322aa4d16c48', 'KEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('93c2155b-5ca6-5961-af2d-551669ca1778', 'KEN', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('a4d69527-517f-5ac9-a8f6-4c84b828ac1c', 'MDG', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('b2e1a63f-fe7d-5a6b-acfc-0c4e5baa68ee', 'MDG', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('0ba44824-a25b-5cee-9efa-3f68e4cb3729', 'MDG', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('3d2ba47a-9902-5366-a46b-607370f8f214', 'MLI', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('5298d55f-0265-546b-9168-1e365f1722df', 'MLI', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('258863ef-725a-553a-bbe0-5a4052bdc39a', 'MLI', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('1631920b-cb1b-5aa5-94b2-392f6f9f5948', 'MUS', 'SOVEREIGN_RISK', '2026-06-01', 'BBB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('cbde3fa9-9e36-5e48-8c4b-b75d82c98fcb', 'MUS', 'REGULATORY_RISK', '2026-06-01', 'Low', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c139ddbf-6d59-56d0-9321-9d330bd2c8b5', 'MUS', 'TRANSFER_REPATRIATION', '2026-06-01', '5', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('413b8b5c-70db-5fec-9f80-b231e97f0884', 'MAR', 'SOVEREIGN_RISK', '2026-06-01', 'BB+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('7923c439-dc34-52aa-ab13-447a1378c323', 'MAR', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('2c2be510-6a14-5c40-addd-30567787d427', 'MAR', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('a56c8d4c-aff5-5108-8727-f148eb7cd854', 'MOZ', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('762f08ad-9d3f-5e86-ac76-7e2b058bac7a', 'MOZ', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('b468a653-6425-55e0-aa38-629ddd3087bd', 'MOZ', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d84b8316-ffce-545c-90c7-9a3bceedba1a', 'NAM', 'SOVEREIGN_RISK', '2026-06-01', 'BB-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('0a7ffd75-08f4-504b-93cb-1f0dc862832a', 'NAM', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('8ebd0476-c861-5ae0-9458-d5965a1725f9', 'NAM', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('467ebdaf-1c6e-585e-8dc2-fd50a29676a1', 'NGA', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('40de5d52-a9f5-522c-9bd7-d87d4afd30f1', 'NGA', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d06ed8ef-ac0d-523f-8bdb-d776012eb0a5', 'NGA', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('35aa9a78-5c90-5f46-a41f-49e4ea20e71e', 'RWA', 'SOVEREIGN_RISK', '2026-06-01', 'B', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ad6f28f5-d322-58e4-862d-00d5a1a0f2a6', 'RWA', 'REGULATORY_RISK', '2026-06-01', 'Moderate', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('2645777a-cdc6-5627-9aa6-de16d8cdcd43', 'RWA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('c8f5e2e5-d22a-5ef3-90bd-697c7f109bc8', 'SEN', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ee795eaa-01bc-533b-be44-27808c5a26e5', 'SEN', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d4676e06-483a-5f3d-a076-e9886027fd29', 'SEN', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('33c94785-dec1-516f-8077-d0b5efeed308', 'ZAF', 'SOVEREIGN_RISK', '2026-06-01', 'BB', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('b69fc957-b98b-5e99-b96f-2336e06c240e', 'ZAF', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ad36e613-18ec-5006-a53d-aea3ee3bd7d5', 'ZAF', 'TRANSFER_REPATRIATION', '2026-06-01', '4', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('fdd83044-8901-51ef-a6f8-979aa2f1be1c', 'TZA', 'SOVEREIGN_RISK', '2026-06-01', 'B+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('16005500-73d8-57e9-8c3c-5f4ecceaf65a', 'TZA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('79a9f7c9-dbd0-58cb-bb76-9bb6f9dd9fc3', 'TZA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d8b17b3e-c625-5d37-a5e5-5ea96e74fadd', 'TGO', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('e294e7ac-acd7-51d6-8796-07f288e83f54', 'TGO', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('31f2a809-cede-5fca-ae13-858f97ea2b00', 'TGO', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('06a1a7b8-4fbd-5d53-94ef-657eb4122638', 'TUN', 'SOVEREIGN_RISK', '2026-06-01', 'CCC+', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('97ae10cf-2e21-547a-b3e1-3ebd9c9a6c45', 'TUN', 'REGULATORY_RISK', '2026-06-01', 'High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('53f77ee3-6f64-5eff-b48e-a8d490003ef7', 'TUN', 'TRANSFER_REPATRIATION', '2026-06-01', '2', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('17c1db77-a424-5adf-80fc-e37f198b5893', 'UGA', 'SOVEREIGN_RISK', '2026-06-01', 'B-', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('d65559ae-b5eb-5640-a84e-8ee01b7112ff', 'UGA', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('ba1e5f77-b87d-5485-aaf9-eda29c5121e5', 'UGA', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('04f17f21-61c8-5f4c-b612-b4ce73011939', 'ZMB', 'SOVEREIGN_RISK', '2026-06-01', 'CCC', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('33d0be53-2718-5b83-9557-5fbb01f1d828', 'ZMB', 'REGULATORY_RISK', '2026-06-01', 'Elevated', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('aa6bece1-ba0b-5c30-9333-af7feaffca39', 'ZMB', 'TRANSFER_REPATRIATION', '2026-06-01', '3', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('4df65ab6-decf-5dbe-b077-7f76a2fac8a5', 'ZWE', 'SOVEREIGN_RISK', '2026-06-01', 'NA', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('fac079a2-15d1-5a0f-b804-863daa912fc4', 'ZWE', 'REGULATORY_RISK', '2026-06-01', 'Very High', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000'),
+('60b505cd-cfdb-5db4-84ad-239621eafa97', 'ZWE', 'TRANSFER_REPATRIATION', '2026-06-01', '1', 'Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See the source workbook note in the project specification.', '00000000-0000-0000-0000-000000000000')
 ON CONFLICT (id) DO NOTHING;
 
 -- 10. fx_convertibility_regimes: volatility proxy (27 rows)
@@ -1099,33 +1457,9 @@ INSERT INTO fx_convertibility_regimes (id, country_code, classification, valid_f
 ('923663e8-d529-5636-b878-36ce5c39d474', 'ZWE', 'High', '2026-06-01', NULL, '00000000-0000-0000-0000-000000000000')
 ON CONFLICT (id) DO NOTHING;
 
--- 11. expropriation_flags (27 rows)
-INSERT INTO expropriation_flags (id, country_code, flag, notes, as_of_date, created_by) VALUES
-('a59105d6-ebe4-57ba-b940-6ccb58a754ea', 'DZA', false, 'Workbook Expropriation Check tab basis: No recent expropriation; 1971 hydrocarbons nationalisation is historical. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('d0cf7d86-9646-5fbd-816d-31fa12e19f3a', 'BEN', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Kérékou-era nationalisations pre-1990. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('6a6b7833-1e5c-5e71-a3a2-2c671fba9f6a', 'BWA', false, 'Workbook Expropriation Check tab basis: No record of expropriating foreign-held assets. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('4e990a3f-abf9-574d-b3f8-cfffd58ef42d', 'BFA', true, 'Workbook Expropriation Check tab basis: ACTIVE 2024–25: nationalised Boungou & Wahgnion mines; 5 Endeavour/Lilium mines → state SOPAMIB; 2024 code caps compensation. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('b28d68f7-9028-5f30-9d1b-5bf15ddcfb0a', 'CMR', false, 'Workbook Expropriation Check tab basis: No significant expropriation record. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('98c7be35-28c9-5a72-85cd-ec274519e833', 'CIV', false, 'Workbook Expropriation Check tab basis: No significant expropriation record. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('d78989ee-d753-547a-a801-2432607ecca5', 'COD', true, 'Workbook Expropriation Check tab basis: Ongoing ISDS arbitrations 2023–25; Gécamines contract renegotiations (current). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('f18178d4-22f9-5aaa-8db5-68c94781cbfd', 'EGY', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Suez/Nasser-era are historical. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('060fea93-b09d-57bc-bda5-1d861c2c1192', 'ETH', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Derg 1975 is historical (now liberalising). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('25463cca-1afa-577b-91fb-9efb2fefa6f0', 'GHA', false, 'Workbook Expropriation Check tab basis: Nkrumah/1970s state takeovers — older/partial; below threshold?. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('64c1358a-fb04-5541-a172-a656f8d1ad2d', 'KEN', false, 'Workbook Expropriation Check tab basis: Africanisation but no major foreign-asset seizure. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('5750aa5b-ecb5-5a11-a68c-8ccb089a8814', 'MDG', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Ratsiraka-era nationalisations are historical. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('30ca1387-2073-5192-a849-eccf51ccfea4', 'MLI', true, 'Workbook Expropriation Check tab basis: ACTIVE 2023–25: nationalised Fekola/Yatela/Morila; seized ~3t gold & took over Barrick Loulo-Gounkoto; Barrick ICSID case. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('381fbf9e-8135-5cd9-9523-91e7c32e2f87', 'MUS', false, 'Workbook Expropriation Check tab basis: No expropriation record (investment hub). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('e85aa520-4fd9-59a3-8b78-a122dbecf85b', 'MAR', false, 'Workbook Expropriation Check tab basis: No recent expropriation; 1973 ''Moroccanisation'' is historical. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('b8e360d7-acbb-5724-850a-e21e367ce50f', 'MOZ', false, 'Workbook Expropriation Check tab basis: No recent expropriation; 1975–77 nationalisations are historical. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('a1491a22-27ef-51fc-bf5f-f095fad35251', 'NAM', false, 'Workbook Expropriation Check tab basis: No expropriation record (land reform = willing-buyer/-seller). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('20ea29a8-1ecf-58d6-b0cd-fa2304539979', 'NGA', false, 'Workbook Expropriation Check tab basis: No recent expropriation; 1970s indigenisation historical (2022 export ban only). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('6a90a3f7-98d2-5fc0-ab89-8474722affad', 'RWA', false, 'Workbook Expropriation Check tab basis: No expropriation record. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('43dc274e-a05f-54be-93f5-e28bfc76c874', 'SEN', false, 'Workbook Expropriation Check tab basis: No significant expropriation record. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('b68b3015-0374-545a-9113-69883b61e4a3', 'ZAF', false, 'Workbook Expropriation Check tab basis: No foreign-asset expropriation; 2024 Expropriation Act = prospective land — watch. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('0b8ddb72-aebf-54df-a11f-5b508059d02a', 'TZA', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Arusha 1967 historical (2019 Barrick dispute settled). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('3175990b-c56f-552f-9959-a9f9b435f523', 'TGO', false, 'Workbook Expropriation Check tab basis: No significant expropriation record. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('68d5f017-9dea-510b-88ac-f9e38d66ce5c', 'TUN', false, 'Workbook Expropriation Check tab basis: 1964 nationalisation of foreign (French) farmland — older; below threshold?. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('ea3536b5-b5fc-5d45-9883-82ab68d0d5d9', 'UGA', false, 'Workbook Expropriation Check tab basis: No recent expropriation; Amin 1972 historical (2023 mining law = watch only). Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('23c68fe9-1be4-56aa-a401-491fd5a87a5b', 'ZMB', false, 'Workbook Expropriation Check tab basis: No recent expropriation; 1970s copper nationalisations historical; Vedanta/KCM returned 2024. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000'),
-('c9c2ce21-32b9-5018-a041-b0989dd5287f', 'ZWE', false, 'Workbook Expropriation Check tab basis: No recent expropriation event; 2000s land seizures historical; 2022 lithium export ban is regulatory. Transcribed from Register30_Country_Risk_v3.xlsx ("Country Scores" tab), as of 2026-06-01. NOT computed or re-derived by this system - pending independent re-derivation once real ingestion (World Bank WGI, Oxford Economics FX/reserves, agency rating feed) exists. See SPEC.md "Source workbook" section.', '2026-06-01', '00000000-0000-0000-0000-000000000000')
-ON CONFLICT (id) DO NOTHING;
+-- 11. expropriation_flags - REMOVED 2026-09-17 by instruction ("remove all
+-- expropriation"). The 27 flags transcribed from the old workbook used to be
+-- seeded here. Expropriation now starts empty and is recorded only from real,
+-- sourced precedents (Operating Reference rule 5). On databases that already
+-- held them they were VOIDED, not deleted - undo voids, it never deletes - so
+-- the audit trail still shows what the workbook asserted.

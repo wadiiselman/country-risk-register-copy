@@ -311,7 +311,10 @@ def test_a_band_only_methodology_is_not_offered_for_scoring(seeded_db):
         "SELECT m.version FROM methodologies m WHERE EXISTS ("
         "  SELECT 1 FROM tier_thresholds t WHERE t.methodology_version = m.version)"
     )]
-    assert "v1.0.0-draft" in offered
+    # The Operating Reference holds the composite bands since 2026-09-17;
+    # v1.0.0-draft keeps its configs and history but no longer scores.
+    assert "v2.0.0-operating-reference" in offered
+    assert "v1.0.0-draft" not in offered
     assert "v1.1.0-fx-volatility-draft" not in offered
 
 

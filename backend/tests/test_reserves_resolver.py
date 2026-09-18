@@ -11,7 +11,7 @@ Basis first, freshness second, the analyst always able to override:
   2. Else the next source in order (FRED / IMF AFRREO, goods AND services),
      flagged REVIEW because it is a different measure - on 2024 data it put
      14 of 32 markets in a different SPEC section-5 band from Oxford.
-  3. A market whose reserves are POOLED at a regional central bank (BCEAO,
+  3. [Until 2026-09-14] A market whose reserves are POOLED at a bank (BCEAO,
      BEAC) has no national figure to resolve. SPEC section 5: show "pooled",
      never a fabricated national number. Flagged REVIEW.
   4. Nothing usable: INPUT_NEEDED, so the analyst is asked.
@@ -39,6 +39,8 @@ def cand(source, as_of, value, basis="goods"):
 
 OXF = lambda d, v: cand("OXFORD_ECONOMICS", d, v, "goods")
 FRED = lambda d, v: cand("FRED", d, v, "goods and services")
+CALC = lambda d, v: cand("TRADING_ECONOMICS_CALC", d, v, "goods (calculated)")
+WDI = lambda d, v: cand("WORLD_BANK", d, v, "total reserves over goods and services")
 
 
 def resolve(candidates, analyst=None, pool=None):
@@ -111,6 +113,39 @@ class TestFallback:
         assert "too old to count" in r["reason"]
 
 
+class TestNewestFallback:
+    """Decision 2026-09-17: one primary source for comparability; when it
+    cannot stand, the NEWEST usable fallback wins, whatever its position."""
+
+    def test_the_newest_fallback_wins(self):
+        r = resolve([OXF("2023-12-31", 0.8), FRED("2025-12-31", 0.95), CALC("2026-06-30", 1.59)])
+        assert (r["status"], r["source"], r["value"]) == ("FALLBACK", "TRADING_ECONOMICS_CALC", 1.59)
+
+    def test_a_fresh_primary_still_beats_a_newer_fallback(self):
+        r = resolve([OXF("2025-12-31", 3.0), CALC("2026-06-30", 4.0)])
+        assert r["source"] == "OXFORD_ECONOMICS"
+
+    def test_order_breaks_a_tie_on_date(self):
+        r = resolve([FRED("2025-12-31", 1.0), WDI("2025-12-31", 2.0)])
+        assert r["source"] == "FRED"
+
+    def test_a_fresh_fallback_beats_a_stale_one(self):
+        r = resolve([WDI("2024-12-31", 0.85), FRED("2018-12-31", 3.4)])
+        assert (r["status"], r["source"]) == ("FALLBACK", "WORLD_BANK")
+
+    def test_stale_last_resort_takes_the_newest(self):
+        r = resolve([FRED("2018-12-31", 3.38), WDI("2000-12-31", 0.85)])
+        assert (r["status"], r["source"], r["value"]) == ("STALE_FALLBACK", "FRED", 3.38)
+
+    def test_a_stale_primary_is_the_last_resort_like_any_other(self):
+        r = resolve([OXF("2021-12-31", 3.41), WDI("2019-12-31", 1.6)])
+        assert (r["status"], r["source"]) == ("STALE_FALLBACK", "OXFORD_ECONOMICS")
+
+    def test_a_newer_analyst_entry_beats_a_stale_last_resort(self):
+        r = resolve([WDI("2017-12-31", 0.19)], analyst={"as_of_date": "2026-01-31", "value": 1.2})
+        assert r["status"] == "ANALYST"
+
+
 # ------------------------------------------------------- input needed
 class TestInputNeeded:
     def test_no_source_at_all(self):
@@ -119,16 +154,19 @@ class TestInputNeeded:
         assert r["flag"] == "INPUT_NEEDED"
         assert r["value"] is None
 
-    def test_every_source_too_old(self):
-        """Eritrea: FRED stops in 2018. A confirmed series is not a current one."""
+    def test_every_source_too_old_uses_the_newest_flagged(self):
+        """Eritrea: FRED stops in 2018. Out of date is not current - but since
+        2026-09-17 the newest figure known is used as a last resort, flagged,
+        rather than leaving the market with nothing (as ratings already do)."""
         r = resolve([FRED("2018-12-31", 3.0)])
-        assert r["status"] == "INPUT_NEEDED"
-        assert r["value"] is None
-        assert r["considered"][0]["verdict"] == "stale"
+        assert r["status"] == "STALE_FALLBACK"
+        assert r["flag"] == "REVIEW"
+        assert r["value"] == 3.0
+        assert "out of date" in r["reason"].lower()
 
     def test_one_day_outside_the_window_is_stale(self):
         edge = (TODAY - datetime.timedelta(days=WINDOW + 1)).isoformat()
-        assert resolve([OXF(edge, 2.0)])["status"] == "INPUT_NEEDED"
+        assert resolve([OXF(edge, 2.0)])["status"] == "STALE_FALLBACK"
 
     def test_a_missing_value_is_not_a_usable_candidate(self):
         r = resolve([OXF("2026-06-30", None), FRED("2025-12-31", 2.0)])
@@ -141,19 +179,30 @@ class TestInputNeeded:
 
 # --------------------------------------------------------------- pooled
 class TestPooled:
-    def test_pooled_market_gets_no_national_figure(self):
-        """SPEC section 5: show "pooled", never a fabricated national number -
-        even when Oxford publishes one."""
-        r = resolve([OXF("2025-12-31", 2.54)], pool="BCEAO")
-        assert r["status"] == "POOLED"
-        assert r["flag"] == "REVIEW"
-        assert r["value"] is None
-        assert r["pool"] == "BCEAO"
+    def test_pooled_market_resolves_like_any_other(self):
+        """Changed 2026-09-14 by instruction.
 
-    def test_pooled_market_still_lists_the_national_estimates(self):
-        """Shown for reference, labelled - not thrown away."""
+        A BCEAO member used to resolve to POOLED with no value, on the SPEC
+        section 5 reasoning that a national figure for a union member is not
+        a national fact. The published figure is now shown and scored, and
+        that reasoning travels with it as a note on the page instead.
+        """
+        r = resolve([OXF("2025-12-31", 2.54)], pool="BCEAO")
+        assert r["status"] == "PRIMARY"
+        assert r["value"] == 2.54
+        assert r["pool"] == "BCEAO"      # what the note is built from
+
+    def test_the_pool_is_still_reported_so_the_page_can_say_so(self):
+        # The caveat is not dropped, only moved: withholding the number hid
+        # data the source does publish.
         r = resolve([OXF("2025-12-31", 2.54)], pool="BEAC")
-        assert r["considered"][0]["verdict"] == "reference only (pooled)"
+        assert r["pool"] == "BEAC"
+        assert r["considered"][0]["verdict"] == "used"
+
+    def test_a_pooled_market_with_no_source_still_asks_the_analyst(self):
+        r = resolve([], pool="BCEAO")
+        assert r["status"] == "INPUT_NEEDED"
+        assert r["pool"] == "BCEAO"
 
     def test_analyst_union_figure_resolves_a_pooled_market(self):
         r = resolve([OXF("2025-12-31", 2.54)], pool="BCEAO",
@@ -216,13 +265,13 @@ class TestContract:
 
     @pytest.mark.parametrize("status,flag", [
         ("PRIMARY", "OK"), ("ANALYST", "OK"), ("FALLBACK", "REVIEW"),
-        ("POOLED", "REVIEW"), ("INPUT_NEEDED", "INPUT_NEEDED")])
+        ("STALE_FALLBACK", "REVIEW"), ("INPUT_NEEDED", "INPUT_NEEDED")])
     def test_flag_follows_status(self, status, flag):
         cases = {
             "PRIMARY": resolve([OXF("2026-06-30", 3.0)]),
             "ANALYST": resolve([], analyst={"as_of_date": "2026-06-30", "value": 1}),
             "FALLBACK": resolve([FRED("2025-12-31", 1.0)]),
-            "POOLED": resolve([], pool="BCEAO"),
+            "STALE_FALLBACK": resolve([FRED("2018-12-31", 1.0)]),
             "INPUT_NEEDED": resolve([]),
         }
         assert cases[status]["flag"] == flag

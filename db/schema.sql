@@ -1,7 +1,7 @@
 -- SQLite schema for the Country Risk Register.
 --
 -- This is the CONSOLIDATED END STATE of the six Postgres migrations that
--- were applied against Supabase (retired, not part of this repository). It is
+-- were applied against Supabase (now frozen under legacy/postgres/). It is
 -- not a replay of that history: SQLite starts from nothing here, so the
 -- file describes the tables as they should be today, once.
 --
@@ -145,7 +145,53 @@ CREATE TABLE tier_thresholds (
     tier_name               TEXT NOT NULL,
     lower_bound             REAL NOT NULL,
     upper_bound             REAL NOT NULL,
+    -- The Operating Reference's sentence for the band [2026-09-17], e.g.
+    -- "Material country risk. Standard process with a country risk annex".
+    qualitative_assessment  TEXT,
     UNIQUE (methodology_version, tier_name)
+) STRICT;
+
+-- Written rubrics for the judgement scores [2026-09-17]. The Operating
+-- Reference defines dimension K as a judgement against five written levels;
+-- the words ARE the scale, so they are seed data the entry form shows the
+-- analyst, not text typed into the dashboard.
+CREATE TABLE judgement_rubrics (
+    rubric_code     TEXT NOT NULL,
+    level           INTEGER NOT NULL CHECK (level BETWEEN 1 AND 5),
+    descriptor      TEXT NOT NULL,
+    PRIMARY KEY (rubric_code, level)
+) STRICT;
+
+-- Numeric methodology parameters that are not band tables [2026-09-17]: the
+-- trend's window and thresholds, the appetite tier ceilings. Seed data, so a
+-- threshold is edited in db/seed.sql and never in Python.
+CREATE TABLE methodology_parameters (
+    methodology_version     TEXT NOT NULL REFERENCES methodologies(version),
+    name                    TEXT NOT NULL,
+    value                   REAL NOT NULL,
+    description             TEXT,
+    PRIMARY KEY (methodology_version, name)
+) STRICT;
+
+-- Outlook rank for trend marker 1 (Operating Reference, Lookups table 10):
+-- when the rating band is unchanged, a higher-ranked outlook than a year ago
+-- is an improvement.
+CREATE TABLE outlook_ranks (
+    outlook     TEXT PRIMARY KEY,
+    rank        INTEGER NOT NULL
+) STRICT;
+
+-- Appetite tiers - the PROCESS consequence of a composite and its trend.
+-- Evaluated in sort_order; the first row whose ceiling the composite is at or
+-- below, and whose trend condition (if any) holds, applies.
+CREATE TABLE appetite_tiers (
+    methodology_version     TEXT NOT NULL REFERENCES methodologies(version),
+    tier_name               TEXT NOT NULL,
+    sort_order              INTEGER NOT NULL,
+    max_composite           REAL NOT NULL,
+    requires_trend          TEXT,
+    description             TEXT,
+    PRIMARY KEY (methodology_version, tier_name)
 ) STRICT;
 
 -- 3. Ingestion audit trail
@@ -371,6 +417,13 @@ CREATE TABLE expropriation_events (
     target                  TEXT,
     arbitration_status      TEXT,
     source_citation         TEXT,
+    -- Added 2026-09-14 with the simplified entry form: why it happened, in
+    -- the analyst's words. Nullable - every row logged before it exists
+    -- without one, and bootstrap.py adds the column in place.
+    reasons                 TEXT,
+    -- Operating Reference rule 5 [2026-09-17]: "Record the event, year, sector
+    -- and source." Nullable for rows logged before the rule; required by the form.
+    sector                  TEXT,
     voided_at       TEXT,
     voided_by       TEXT
 ) STRICT;

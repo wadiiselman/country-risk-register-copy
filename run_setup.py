@@ -51,6 +51,7 @@ SOURCES = [
     ("IMF - DataMapper ratio", "backend.ingestion.imf_datamapper", "ImfDataMapperIngestor", "IMF_DATAMAPPER", None),
     ("Frankfurter - daily FX", "backend.ingestion.frankfurter", "FrankfurterIngestor", "FRANKFURTER", None),
     ("TradingEconomics - ratings", "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor", "TRADING_ECONOMICS", None),
+    ("TheGlobalEconomy - ratings (3 agencies)", "backend.ingestion.theglobaleconomy", "TheGlobalEconomyRatingsIngestor", "THEGLOBALECONOMY", None),
     ("TradingEconomics - reserves & imports", "backend.ingestion.trading_economics_macro", "TradingEconomicsMacroIngestor", "TRADING_ECONOMICS_MACRO", None),
     ("Oxford Economics", "backend.ingestion.oxford_economics", "OxfordEconomicsIngestor", "OXFORD_ECONOMICS", "OE_API_KEY"),
     ("FRED", "backend.ingestion.fred", "FredIngestor", "FRED", "FRED_API_KEY"),
@@ -187,6 +188,12 @@ def calculate_scores():
         conn.close()
     if not row:
         return 0
+    from backend.scoring.engine import (
+        OPERATING_REFERENCE_VERSION, calculate_operating_reference)
+    if row[0] == OPERATING_REFERENCE_VERSION:
+        # Scored as of TODAY: every input is read live from the sources, and
+        # a market missing any dimension is simply not stored.
+        return len(calculate_operating_reference(datetime.date.today(), row[0])["stored"])
     # Markets missing a scored input are skipped by the engine, which prints a
     # line for each - expected, and not an error, so it is kept out of view.
     with contextlib.redirect_stdout(io.StringIO()):
@@ -233,10 +240,34 @@ def main():
         results.append((label, outcome))
         say(f"    {outcome}" + (f"  ({secs:.0f}s)" if secs else ""))
 
-    say("\n4. Composite scores")
+    say("\n4. Repatriation risk assessment (convertibility & transfer)")
+    from backend.imports.repatriation_sheet import DEFAULT_PATH, import_scores
+    if DEFAULT_PATH.exists():
+        from backend.db import get_db_connection
+        _c = get_db_connection()
+        try:
+            _r = import_scores(_c, DEFAULT_PATH)
+            say(f"  {len(_r['written'])} written, {len(_r['skipped'])} already held")
+        finally:
+            _c.close()
+    else:
+        say(f"  skipped - {DEFAULT_PATH.name} not found in references/")
+
+    from backend.imports.lic_dsa import DEFAULT_PATH as DSA_PATH, import_rows, parse_list, read_pdf
+    if DSA_PATH.exists():
+        from backend.db import get_db_connection
+        _c = get_db_connection()
+        try:
+            _r = import_rows(_c, parse_list(read_pdf(DSA_PATH)), source_name=DSA_PATH.name)
+            say(f"  IMF LIC-DSA list: {len(_r['written'])} written, {len(_r['skipped'])} already held")
+        finally:
+            _c.close()
+
+    say("\n5. Composite scores")
     n = calculate_scores()
-    say(f"  {n} markets scored as of {SCORING_DATE} "
-        "(markets missing a scored input are left without a composite, by design)")
+    say(f"  {n} markets scored as of {datetime.date.today()} "
+        "(a market missing any of the four dimensions - K is entered by an analyst - "
+        "is left without a composite, by design)")
 
     say("\nSummary")
     for label, outcome in results:

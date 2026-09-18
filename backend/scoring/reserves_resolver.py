@@ -12,12 +12,35 @@ Basis first, freshness second, the analyst always able to override:
                 the result is flagged REVIEW: the only fallback today is
                 FRED / IMF AFRREO on a goods-AND-services basis, which on
                 2024 data put 14 of 32 markets in a different band.
-  3. POOLED   - a market whose reserves sit at a regional central bank
-                (BCEAO, BEAC) gets no national figure at all. SPEC section 5:
-                show "pooled", never a fabricated national number. The
-                national estimates are still returned, labelled reference
-                only. Flagged REVIEW.
-  4. INPUT_NEEDED - nothing usable, so the analyst is asked.
+  3. INPUT_NEEDED - nothing usable, so the analyst is asked.
+
+AMENDED 2026-09-17 BY INSTRUCTION ("use the most suitable fallback, even the
+calculated months of import; prioritise one source for comparison, and prefer
+the newest figures when falling back"):
+
+  1. PRIMARY        - unchanged: the primary source, if fresh enough.
+  2. FALLBACK       - the NEWEST fresh candidate among the rest (FRED, the
+                      TradingEconomics calculation, the World Bank), candidate
+                      order breaking a tie on date. Flagged REVIEW.
+  3. STALE_FALLBACK - nothing fresh at all: the newest figure known, however
+                      old, used as a last resort and flagged REVIEW with its
+                      age in the reason - as ratings already do. Before this,
+                      a market with only a 2021 figure scored nothing.
+  4. INPUT_NEEDED   - no figure from any source.
+
+POOLED RESERVES, CHANGED 2026-09-14 BY INSTRUCTION
+--------------------------------------------------
+A member of a currency union (BCEAO, BEAC) used to resolve to POOLED with no
+value at all: SPEC section 5 says a national months-of-cover figure for such a
+market is not a national fact. It now resolves exactly like any other market -
+the published figure is shown and scored where a source has one - and the
+caveat travels with it as a NOTE on the page rather than as a withheld number.
+The pool is still returned in `pool`, and it is what the note is built from.
+
+The reasoning behind the old treatment has not gone away, only moved: a reader
+who sees 5.31 months for a BCEAO member is told, beside the figure, that the
+reserves backing it sit at the union. Withholding the number entirely hid data
+that Oxford does publish; an analyst entry still replaces it.
 
   ANALYST - an analyst entry competes on as-of date like any other value
             (SPEC.md: newest wins, whoever produced it). It beats a
@@ -53,13 +76,15 @@ FLAG_FOR = {
     "PRIMARY": "OK",
     "ANALYST": "OK",
     "FALLBACK": "REVIEW",
-    "POOLED": "REVIEW",
+    "STALE_FALLBACK": "REVIEW",
     "INPUT_NEEDED": "INPUT_NEEDED",
 }
 
 SOURCE_LABEL = {
     "OXFORD_ECONOMICS": "Oxford Economics",
     "FRED": "FRED (IMF AFRREO)",
+    "TRADING_ECONOMICS_CALC": "calculated from TradingEconomics",
+    "WORLD_BANK": "World Bank (WDI)",
     "ANALYST": "analyst entry",
 }
 
@@ -109,20 +134,26 @@ def resolve_reserves_cover(
     """
     today = today or datetime.date.today()
 
-    considered = []
-    chosen = None
-    for c in candidates:
-        why_not = _usable(c, today, max_age_days)
-        if pool:
-            verdict = "reference only (pooled)"
-        elif why_not:
-            verdict = why_not
-        elif chosen is None:
-            verdict = "used"
-            chosen = c
-        else:
-            verdict = "not needed"
-        considered.append({**c, "verdict": verdict})
+    considered = [{**c, "verdict": _usable(c, today, max_age_days) or "usable"}
+                  for c in candidates]
+
+    def newest(entries):
+        # max() keeps the FIRST of equal dates, so candidate order breaks a tie.
+        return max(entries, key=lambda c: _parse(c["as_of_date"]), default=None)
+
+    fresh = [c for c in considered if c["verdict"] == "usable"]
+    chosen = next((c for c in fresh if c["source"] == primary_source), None)
+    if chosen is None:
+        chosen = newest(fresh)
+    stale_used = False
+    if chosen is None:
+        chosen = newest([c for c in considered if c["verdict"] == "stale"])
+        stale_used = chosen is not None
+    for c in considered:
+        if c is chosen:
+            c["verdict"] = "used"
+        elif c["verdict"] == "usable":
+            c["verdict"] = "not needed"
 
     # ---- the analyst, on the newest-as-of-date rule --------------------
     superseded = None
@@ -134,30 +165,26 @@ def resolve_reserves_cover(
             return _result(
                 "ANALYST", analyst["value"], analyst["as_of_date"],
                 "ANALYST", basis="as entered",
-                reason=("Analyst entry, the newest value held for this "
-                        "market." + (" It replaces the pooled treatment."
-                                     if pool else "")),
+                reason="Analyst entry, the newest value held for this market.",
                 considered=considered, pool=pool)
         superseded = analyst
 
-    if pool:
-        return _result(
-            "POOLED", None, None, None, basis=None,
-            reason=(f"Reserves are pooled at the {pool}. A national months-of-"
-                    f"cover figure for a member is not a national fact, "
-                    f"so none is used. Enter the union-level "
-                    f"cover if one should stand for this market."),
-            considered=considered, pool=pool, superseded=superseded)
-
     if chosen is None:
-        stale = [c for c in considered if c["verdict"] == "stale"]
-        detail = ("; ".join(f"{SOURCE_LABEL.get(c['source'], c['source'])} "
-                            f"last measured {str(c['as_of_date'])[:10]}"
-                            for c in stale)
-                  or "no source publishes a measured figure for this market")
         return _result(
             "INPUT_NEEDED", None, None, None, basis=None,
-            reason=(f"No usable figure: {detail}. An analyst entry is needed."),
+            reason=("No usable figure: no source publishes a measured figure for "
+                    "this market. An analyst entry is needed."),
+            considered=considered, pool=pool, superseded=superseded)
+
+    if stale_used:
+        label = SOURCE_LABEL.get(chosen["source"], chosen["source"])
+        return _result(
+            "STALE_FALLBACK", chosen["value"], chosen["as_of_date"], chosen["source"],
+            basis=chosen.get("basis"),
+            reason=(f"Out of date - indicative only: nothing within the freshness window "
+                    f"from any source, so the newest figure known is used, {label} "
+                    f"measured {str(chosen['as_of_date'])[:10]}. Confirm it, or enter a "
+                    f"current figure."),
             considered=considered, pool=pool, superseded=superseded)
 
     # PRIMARY by identity, not by position - see primary_source above.

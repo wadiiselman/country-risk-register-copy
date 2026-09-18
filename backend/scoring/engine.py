@@ -387,6 +387,118 @@ class ScoringEngine:
             conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Operating Reference v1.0 [2026-09-17, step 6]
+#
+# The composite is no longer a weighted average of banded inputs, so it does
+# not go through ScoringEngine above - that class stays for the v1.0.0-draft
+# history and its tests. The four dimensions come from the gatherer the
+# dashboard also uses, so what is stored is what the screen computes.
+
+OPERATING_REFERENCE_VERSION = "v2.0.0-operating-reference"
+
+
+def _dimension_text(letter, inputs):
+    """raw_value for one composite_score_inputs row: what the score rests on."""
+    c = inputs["components"]
+
+    def part(name, d):
+        if not d or d.get("value") is None:
+            return f"{name} missing"
+        return f"{name} {d['value']:.2f} ({d.get('as_of_date')}) scores {d.get('score')}"
+
+    if letter == "I":
+        r = c["rating"]
+        rating = (f"rating {r['value']} [{r['basis']}] scores {r['score']}"
+                  if r["score"] is not None
+                  else "no rating - rule 2, political stability alone")
+        return f"{rating}; " + part("political stability", c["political_stability"])
+    if letter == "J":
+        dep = c["depreciation"]
+        dep_text = (f"worst 3m depreciation {dep['value']:.2f}% ({dep['source']}) "
+                    f"scores {dep['score']}"
+                    if dep["value"] is not None else "depreciation missing")
+        return part("reserve cover", c["reserves"]) + "; " + dep_text
+    if letter == "K":
+        return (f"convertibility {c['convertibility']}, transfer {c['transfer']}, "
+                f"entry registration {c['entry_registration']} ({c['k_as_of']})")
+    return (part("regulatory quality", c["regulatory_quality"]) + "; "
+            + part("rule of law", c["rule_of_law"]))
+
+
+def calculate_operating_reference(as_of_date: datetime.date,
+                                  methodology_version: str = OPERATING_REFERENCE_VERSION,
+                                  conn=None) -> Dict[str, Any]:
+    """Store every COMPLETE market's composite as of `as_of_date`.
+
+    Returns {"stored": [iso...], "incomplete": {iso: [missing letters]}}.
+    A market that was complete on an earlier run for the same date but is not
+    now (an undone K judgement) has that date's composite removed: a stored
+    composite must never outlive the inputs it was calculated from.
+    """
+    from backend.operating_reference_inputs import gather_all
+
+    own = conn is None
+    conn = conn or get_db_connection()
+    stored, incomplete = [], {}
+    day = as_of_date.isoformat()
+    try:
+        gathered = gather_all(conn, as_of_date)
+        with conn.cursor() as cur:
+            for iso, inputs in gathered.items():
+                n = inputs["composite"]
+                if n["value"] is None:
+                    incomplete[iso] = n["missing"]
+                    cur.execute(
+                        "SELECT id FROM composite_scores WHERE country_code = ? "
+                        "AND as_of_date = ? AND methodology_version = ?;",
+                        (iso, day, methodology_version))
+                    row = cur.fetchone()
+                    if row:
+                        cur.execute("DELETE FROM composite_score_inputs "
+                                    "WHERE composite_score_id = ?;", (row[0],))
+                        cur.execute("DELETE FROM composite_scores WHERE id = ?;", (row[0],))
+                    continue
+                cur.execute(
+                    """
+                    INSERT INTO composite_scores (country_code, as_of_date, methodology_version, overall_score)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT (country_code, as_of_date, methodology_version)
+                    DO UPDATE SET overall_score = EXCLUDED.overall_score,
+                                  calculated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')
+                    RETURNING id;
+                    """,
+                    (iso, day, methodology_version, n["value"]))
+                score_id = cur.fetchone()[0]
+                cur.execute("DELETE FROM composite_score_inputs WHERE composite_score_id = ?;",
+                            (score_id,))
+                # One row per dimension, equally weighted. The flag is not an
+                # input - it caps - so its verdict is written on the last row.
+                for letter in "IJKL":
+                    text = _dimension_text(letter, inputs)
+                    if letter == "L":
+                        text += (f"; expropriation flag {inputs['components']['flag_validity']}"
+                                 + (f", composite capped from {n['uncapped']}"
+                                    if n["capped"] else ""))
+                    cur.execute(
+                        """
+                        INSERT INTO composite_score_inputs
+                            (composite_score_id, weight_applied, normalized_value, raw_value,
+                             is_imputed, imputation_applied)
+                        VALUES (?, 0.25, ?, ?, 0, ?);
+                        """,
+                        (score_id, float(inputs[letter]), text, f"DIMENSION_{letter}"))
+                stored.append(iso)
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        if own:
+            conn.close()
+    return {"stored": stored, "incomplete": incomplete}
+
+
 if __name__ == "__main__":
     # Calculate every country's composite for one date:
     #
@@ -419,6 +531,11 @@ if __name__ == "__main__":
         _conn.close()
     if not _row:
         raise SystemExit("No scoring methodology found - run: python db/bootstrap.py")
-    _ids = ScoringEngine(_row[0]).calculate_all(as_of)
-    print(f"Methodology {_row[0]}: {len(_ids)} composite score(s) calculated "
-          f"as of {as_of}.")
+    if _row[0] == OPERATING_REFERENCE_VERSION:
+        _res = calculate_operating_reference(as_of, _row[0])
+        print(f"Methodology {_row[0]}: {len(_res['stored'])} composite score(s) stored "
+              f"as of {as_of}; {len(_res['incomplete'])} market(s) incomplete.")
+    else:
+        _ids = ScoringEngine(_row[0]).calculate_all(as_of)
+        print(f"Methodology {_row[0]}: {len(_ids)} composite score(s) calculated "
+              f"as of {as_of}.")

@@ -1,5 +1,7 @@
-import httpx
 import datetime
+import json
+
+import httpx
 from typing import Dict, Any, List
 from backend.ingestion.base import BaseIngestor
 
@@ -55,16 +57,37 @@ class WorldBankIngestor(BaseIngestor):
         # World Bank uses 2-letter codes or 3-letter codes. 
         # The API accepts 3-letter ISO codes (e.g., 'USA', 'ZAF') directly.
         url = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator_code}"
+        # The window comes from the mapping, not from here. Reserve cover
+        # (FI.RES.TOTL.MO) is the reason: several African economies last
+        # reported it in the 1990s, and a fixed 2020-2026 window would return
+        # nothing for them - indistinguishable from "the country has no
+        # reserves data at all" when the truth is "the latest figure is from
+        # 1994". A source's own staleness has to be visible, not filtered out.
+        params_json = mapping.get("source_params")
+        if isinstance(params_json, str):
+            params_json = json.loads(params_json)
+        date_range = (params_json or {}).get("DateRange", "2020:2026")
         params = {
-            "date": "2020:2026",
+            "date": date_range,
             "format": "json",
-            "per_page": 100
+            "per_page": 500
         }
         
         print(f"Fetching World Bank: {url} with params {params}")
         
-        # Perform network request
-        response = httpx.get(url, params=params, timeout=15.0)
+        # Perform network request.
+        #
+        # 45 seconds, and one retry. The World Bank API slows down markedly
+        # under a run of sequential requests - 54 markets x 3 indicators - and
+        # at the old 15-second timeout a handful of countries failed for no
+        # reason other than queueing. A timeout that fires on a healthy
+        # request is indistinguishable, in the run log, from a source that is
+        # genuinely down.
+        try:
+            response = httpx.get(url, params=params, timeout=45.0)
+        except httpx.TimeoutException:
+            print(f"World Bank timed out on {country_code}/{indicator_code}; retrying once")
+            response = httpx.get(url, params=params, timeout=45.0)
         
         # Log response status
         if response.status_code != 200:

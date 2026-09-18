@@ -97,7 +97,12 @@ DOWNLOAD_URL = "https://services.oxfordeconomics.com/api/download"
 # 2024 annual is three, which is not a history - and for DR Congo, whose
 # measured data ends in 2023, a 2024 start returns no measured value at
 # all. The annual window (used only by the fallback) reaches back further.
-START_YEAR = {"MONTHLY": 2024, "QUARTERLY": 2024, "ANNUAL": 2015}
+#
+# 2020, not 2024 [2026-09-17]: the trend's reserve marker compares the latest
+# MEASURED figure with the same series a year before it. Where the latest
+# measurement is 2024, a 2024 start holds no 2023 figure at all, and the marker
+# could never be computed for eleven markets.
+START_YEAR = {"MONTHLY": 2020, "QUARTERLY": 2020, "ANNUAL": 2015}
 TIMEOUT_SECONDS = 120.0
 
 # The month each quarter ends in. Reserves cover is a stock at period end.

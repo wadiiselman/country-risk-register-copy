@@ -93,15 +93,30 @@ def test_ratings_before_vintage_floor_are_excluded():
     assert "Moody's" in out.excluded_stale
 
 
-def test_no_eligible_rating_is_old():
-    """Nothing since the floor -> 'Old', which the band table scores 1."""
+def test_no_eligible_rating_uses_the_weakest_stale_one_and_flags_it():
+    """Nothing since the floor: the newest evidence is used, and FLAGGED.
+
+    Changed 2026-09-14 by instruction. Previously this scored 1 ('Old'),
+    which discarded the only evidence the register had and told the reader
+    less than the evidence plus a warning does. The weakest-of-the-pool rule
+    still applies within the stale ratings.
+    """
     out = select([
-        r("S&P", "B-", date(2024, 3, 22)),
-        r("Moody's", "Caa1", date(2023, 7, 27)),
+        r("S&P", "B-", date(2024, 3, 22)),        # score 3
+        r("Moody's", "Caa1", date(2023, 7, 27)),  # score 2 - weaker, wins
     ])
-    assert out.value == "Old"
-    assert out.score == 1
-    assert out.basis == "OLD"
+    assert out.basis == "STALE_AGENCY"
+    assert out.is_stale
+    assert (out.value, out.score) == ("Caa1", 2)
+    assert "confirm before use" in out.rationale
+
+
+def test_the_old_rule_still_stands_when_stale_data_is_refused():
+    """use_stale=False keeps the strict reading: nothing current -> 'Old'."""
+    out = select_sovereign_rating(
+        [r("S&P", "B-", date(2024, 3, 22))], BANDS,
+        today=TODAY, vintage_floor=FLOOR, use_stale=False)
+    assert (out.basis, out.value, out.score) == ("OLD", "Old", 1)
 
 
 def test_no_ratings_at_all_is_na():

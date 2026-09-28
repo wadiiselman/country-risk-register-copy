@@ -323,6 +323,44 @@ def annualised_volatility(rates: Sequence[Tuple[str, float]],
     return statistics.stdev(returns) * math.sqrt(per_year) * 100
 
 
+# A currency whose whole window fits inside this range has not moved: it is
+# pegged, and what the series shows instead is how its quote was constructed.
+# 3% is well clear of the register's real movers - the next-tightest series
+# after the pegs moves several times this - while leaving room for the wobble a
+# cross-rate puts on a fixed parity.
+PEG_RANGE_PCT = 3.0
+
+
+def total_range_pct(rates: Sequence[Tuple[str, float]]) -> Optional[float]:
+    """High over low across the whole series, as a percentage.
+
+    Not a risk measure - a shape test. Volatility answers "how much does this
+    move day to day", which a quote reconstructed through a second currency
+    answers wrongly for a pegged currency: the division carries the noise of
+    two legs snapped at different moments. The full range says whether there
+    was any movement to measure at all.
+    """
+    values = [float(value) for _, value in rates
+              if value is not None and float(value) > 0]
+    if len(values) < 2:
+        return None
+    return (max(values) / min(values) - 1.0) * 100.0
+
+
+def looks_pegged(rates: Sequence[Tuple[str, float]],
+                 tolerance_pct: float = PEG_RANGE_PCT) -> bool:
+    """True where the series never leaves a narrow band around one level.
+
+    Djibouti and Eritrea are the cases this exists for: both hold a hard USD
+    peg, the IMF publishes the official rate unchanged month after month, and
+    Frankfurter - which serves a USD pair by dividing two euro legs - wobbles
+    around the same parity by about a percent. Annualised, that arithmetic
+    reads as 2-5% volatility on currencies that did not move.
+    """
+    spread = total_range_pct(rates)
+    return spread is not None and spread < tolerance_pct
+
+
 def score_volatility(volatility: Optional[float],
                      bands: List[Dict[str, Any]]) -> Optional[float]:
     """Volatility percentage -> the 1-5 score from the seeded band table.

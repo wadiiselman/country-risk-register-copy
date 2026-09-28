@@ -452,6 +452,165 @@ CREATE TABLE composite_scores (
     UNIQUE (country_code, as_of_date, methodology_version)
 ) STRICT;
 
+-- The repatriation risk assessment, as the workbook records it [2026-09-27].
+--
+-- Dimension K has been the assessment's Risk Score since 2026-09-17, but only
+-- the score was imported: the three question scores, what each was decided on
+-- and the sources behind them stayed in a spreadsheet nobody opens next to the
+-- register. These three tables hold the assessment itself, so the profile can
+-- show the reasoning beside the score and an analyst revising it can see what
+-- she is revising.
+--
+-- SCOPE, not country, on the detail tables. The assessment is bloc-aware: a
+-- UEMOA member's evidence is its own rows PLUS its bloc's, and the bloc rows
+-- belong to no single country. country_code is filled where a scope names a
+-- register market and left NULL for a bloc.
+--
+-- Nothing here scores anything by itself - analyst_assessments remains the one
+-- place a K comes from, and re-importing a corrected workbook writes there as
+-- it always did.
+CREATE TABLE repatriation_assessments (
+    country_code            TEXT PRIMARY KEY REFERENCES countries(iso_code),
+    as_of_date              TEXT NOT NULL,
+    revision                TEXT NOT NULL,
+    bloc                    TEXT,
+    q1                      TEXT,
+    q2                      TEXT,
+    q3                      TEXT,
+    raw_total               REAL,
+    risk_score              INTEGER,
+    risk_label              TEXT,
+    trend                   TEXT,
+    evidence_vintage        TEXT,
+    override_applied        TEXT,
+    bloc_deviation          TEXT,
+    sector_flag             TEXT,
+    imf_report              TEXT,
+    imf_finding             TEXT,
+    override_bar            TEXT,
+    revision_change         TEXT,
+    basis                   TEXT,
+    imported_at             TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now'))
+) STRICT;
+
+CREATE TABLE repatriation_questions (
+    scope                   TEXT NOT NULL,
+    country_code            TEXT REFERENCES countries(iso_code),
+    question                TEXT NOT NULL,
+    score                   TEXT,
+    assessment              TEXT,
+    revision                TEXT NOT NULL,
+    PRIMARY KEY (scope, question)
+) STRICT;
+
+CREATE TABLE repatriation_sources (
+    id                      TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
+    scope                   TEXT NOT NULL,
+    country_code            TEXT REFERENCES countries(iso_code),
+    supports                TEXT,
+    source                  TEXT,
+    source_date             TEXT,
+    url                     TEXT,
+    revision                TEXT NOT NULL,
+    UNIQUE (scope, source, supports)
+) STRICT;
+
+-- Signal rules: what counts as a move worth telling the analyst about
+-- [2026-09-28, user: "if an extraction is done and one indicator deteriorated
+-- or improved significantly the analyst will be aware of it"].
+--
+-- One row per indicator. Seed data, not code, for the same reason every band
+-- table is: a threshold is a methodology decision and must be editable without
+-- a migration.
+--
+-- measure  PCT      percentage change over the window
+--          ABS      change in the indicator's own units (months, points)
+--          CATEGORY ordered categories, compared by their band score
+--          NOTCH    agency rating notches (handled from sovereign_rating_scale)
+-- direction UP_GOOD  higher is better (reserves, WGI, CREDR, trade credit)
+--           UP_BAD   higher is worse (exchange rate per USD, inflation, EPRE)
+--
+-- red_move / green_move are the SIZE of a move that raises a signal, always
+-- POSITIVE numbers; `direction` decides which sign is which. A NULL green_move
+-- means improvements are not signalled for that indicator.
+--
+-- window_days is the comparison distance: the newest measured value against the
+-- value the register held that far back. It follows the indicator's own rhythm -
+-- comparing a daily exchange rate day-on-day is noise, and comparing an annual
+-- governance score to "a month ago" compares it with itself.
+CREATE TABLE signal_rules (
+    indicator_code          TEXT PRIMARY KEY REFERENCES indicator_definitions(code),
+    window_days             INTEGER NOT NULL,
+    tolerance_days          INTEGER NOT NULL DEFAULT 45,
+    measure                 TEXT NOT NULL,
+    direction               TEXT NOT NULL,
+    red_move                REAL,
+    green_move              REAL,
+    watch_bands             INTEGER NOT NULL DEFAULT 1,
+    -- Which band table decides a band change. Usually the indicator's own,
+    -- but the three WGI scores share ONE table (WGI_GOVERNANCE_SCORE) so
+    -- that governance is banded the same way wherever it is read.
+    band_indicator          TEXT REFERENCES indicator_definitions(code),
+    role                    TEXT NOT NULL DEFAULT 'context',
+    note                    TEXT
+) STRICT;
+
+-- The register's own history, one row per market per QUARTER
+-- [2026-09-27, user: "divide the scores into quarters and store them ...
+-- whenever a new score is calculated and it belongs to a newer quarter then a
+-- quarter is added"].
+--
+-- A snapshot, not an audit of a run: it carries the score AND the inputs it was
+-- built from, because the History page's question is "what did the register
+-- know when it scored Q1?" and a bare number cannot answer it.
+--
+-- THE LAST CALCULATION IN A QUARTER WINS. The primary key is (market, quarter),
+-- so recalculating inside the same quarter replaces that quarter's row; the
+-- quarters before it are never touched, which is what makes them history.
+--
+-- Past quarters are RECOMPUTED from dated observations - the register's data is
+-- append-only, so the score at a past quarter-end is a calculation rather than a
+-- memory. Two inputs have no quarterly history of their own (the convertibility
+-- assessment and the expropriation flag, both single judgements) and are held at
+-- their current value; `carried` records that, per row.
+--
+-- composite is NULLABLE on purpose: a quarter the register could not score is a
+-- fact worth storing, otherwise every page load recomputes it to find out.
+CREATE TABLE quarterly_scores (
+    country_code            TEXT NOT NULL REFERENCES countries(iso_code),
+    quarter                 TEXT NOT NULL,        -- '2026Q1', sortable
+    quarter_end             TEXT NOT NULL,
+    methodology_version     TEXT NOT NULL REFERENCES methodologies(version),
+    as_of_date              TEXT NOT NULL,        -- the date the data was read at
+    composite               REAL,
+    uncapped                REAL,
+    capped                  INTEGER NOT NULL DEFAULT 0,
+    missing                 TEXT,
+    i_score                 INTEGER,
+    j_score                 INTEGER,
+    k_score                 INTEGER,
+    l_score                 INTEGER,
+    rating                  TEXT,
+    rating_score            INTEGER,
+    rating_basis            TEXT,
+    political_stability     REAL,
+    reserves_months         REAL,
+    reserves_score          INTEGER,
+    reserves_source         TEXT,
+    reserves_status         TEXT,
+    depreciation_3m         REAL,
+    depreciation_36m        REAL,
+    currency_score          INTEGER,
+    regulatory_quality      REAL,
+    rule_of_law             REAL,
+    expropriation_flag      INTEGER,
+    flag_validity           TEXT,
+    k_source                TEXT,
+    carried                 TEXT,
+    calculated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    PRIMARY KEY (country_code, quarter, methodology_version)
+) STRICT;
+
 CREATE TABLE composite_score_inputs (
     id                              TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
     composite_score_id              TEXT NOT NULL REFERENCES composite_scores(id),

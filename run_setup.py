@@ -248,6 +248,13 @@ def main():
         try:
             _r = import_scores(_c, DEFAULT_PATH)
             say(f"  {len(_r['written'])} written, {len(_r['skipped'])} already held")
+            # The reasoning as well as the score: the three question scores,
+            # what each was decided on and every source cited, so the profile
+            # can show what a market's convertibility score rests on.
+            from backend.imports.repatriation_detail import import_detail
+            _d = import_detail(_c, DEFAULT_PATH)
+            say(f"  assessment detail: {_d['assessments']} markets, "
+                f"{_d['questions']} question rows, {_d['sources']} sources")
         finally:
             _c.close()
     else:
@@ -268,6 +275,21 @@ def main():
     say(f"  {n} markets scored as of {datetime.date.today()} "
         "(a market missing any of the four dimensions - K is entered by an analyst - "
         "is left without a composite, by design)")
+
+    say("\n6. Quarterly score history")
+    # Four quarters, each recomputed from the data as it stood at that
+    # quarter-end, so a fresh install shows a trend on day one rather than a
+    # year later. About ten seconds a quarter, once: the rows are stored and a
+    # closed quarter is never recomputed.
+    from backend.db import get_db_connection
+    from backend.score_history import ensure_history
+    from backend.scoring.engine import OPERATING_REFERENCE_VERSION
+    _c = get_db_connection()
+    try:
+        _built = ensure_history(_c, OPERATING_REFERENCE_VERSION)
+        say(f"  {len(_built)} quarter(s) built: {', '.join(_built) or 'already held'}")
+    finally:
+        _c.close()
 
     say("\nSummary")
     for label, outcome in results:

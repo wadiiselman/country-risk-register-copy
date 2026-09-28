@@ -148,6 +148,12 @@ Scores every country for the given date. Use the register's review date: the sta
 assessments are dated **2026-06-01**. A market is scored only when all four scored inputs
 have a value for that date; the others are reported and skipped, never guessed.
 
+`run_setup.py` does this for today's date, and then builds the **last four quarters of score
+history** — each quarter recomputed from the data as it stood at that quarter's end, which is
+possible because every observation carries its own as-of date. That is what makes the trend and
+the Signals and History pages work on a fresh install rather than a year later. It takes about ten
+seconds a quarter, once: a closed quarter is stored and never recomputed.
+
 ## A.7 Run the dashboard
 
 ```bash
@@ -170,8 +176,14 @@ as expected failures. Any test reported as *failed* is a real problem.
 
 ## A.9 Everyday operation
 
-- **Refresh data**: `python run_setup.py` again, or one ingestion command, or the Run
-  buttons — monthly is enough for most sources; Frankfurter is daily.
+- **Refresh data**: the **Refresh all sources and recalculate** button at the top of the
+  Data Ingestion Audit page runs every source in turn, recalculates the composites and
+  records them against the current quarter. The same thing from a terminal is
+  `python run_setup.py`; a single source is one ingestion command, or its Run button.
+  Monthly is enough for most sources; Frankfurter is daily.
+- **Refresh before a quarter ends.** Whatever was last calculated inside a quarter is what
+  the register keeps as that quarter's history — a closed quarter is never recomputed. The
+  History page counts down to the quarter end and turns red in the last fortnight.
 - **After updating the code**: `python -m pip install -r requirements.txt`,
   `python run_setup.py --db-only` (applies any database changes), then **restart Streamlit**. Streamlit reloads the page script when it changes but keeps the
   `backend/` modules it has already imported, so an `ImportError` right after an update means
@@ -198,7 +210,16 @@ backend/
   config.py            settings (.env)
   db.py                SQLite connection layer (foreign keys ON, date adapters)
   expropriation.py     suggested expropriation flag from logged events
+  attention.py         per indicator: does this market need review, or input
+  signals.py           what counts as a significant move (pure)
+  signal_feed.py       builds one market's signals from the register
+  score_history.py     the composite by quarter: compute, store, read back
+  source_comparison.py every publisher's own figure, side by side
+  repatriation_prompt.py  the re-check prompt built from a market's own sources
+  operating_reference_inputs.py  one gatherer: every market's four dimensions
   ingestion/           one module per data source; base.py = shared run logging
+  imports/             the two reference files run_setup.py reads (LIC-DSA, repatriation)
+  exports/             workbook export and independent source verification
   scoring/             scoring engine and the pure rule functions it uses
   tests/               pytest suite and captured source responses (fixtures/)
 db/
@@ -207,6 +228,8 @@ db/
   bootstrap.py         builds / updates the database from the two files above
 frontend/
   app.py               the Streamlit dashboard
+  methodology.py       how each indicator is produced, one at a time; every number
+                       in it is filled from the database, never typed
 .streamlit/config.toml dashboard theme and server settings
 requirements.txt       every Python package needed
 .env.example           configuration template (copy to .env)
@@ -333,13 +356,70 @@ What each source does that is not obvious, and how the code handles it:
 
 ## Dashboard structure
 
-Four pages: **All Countries** (the register, landing view), **Country Risk Profile** (one
-market; all analyst entry happens here), **Change Log** (every analyst entry, with undo),
-**Data Ingestion Audit** (source runs, raw payloads, refresh buttons). Each profile section
-opens with its score, then its details. A missing composite never hides a market's other
-data.
+Six pages: **All Countries** (the register, landing view), **Country Risk Profile** (one
+market; all analyst entry happens here), **Signals** (what moved since the last extraction),
+**History** (the composite by quarter), **Change Log** (every analyst entry, with undo),
+**Data Ingestion Audit** (source runs, raw payloads, a refresh button per source and one for
+all of them). Signals and History were one page briefly and were split: alerts are read daily,
+the quarterly history when someone asks what a score used to be.
+
+Each profile section opens with its score, then its details, with the explanations folded into
+expanders. The profile header is two cards - the composite and the trend - and the four
+dimension scores sit behind one click. A missing composite never hides a market's other data.
+
+**No number that the page can read is typed into it.** Counts of markets, coverage claims,
+window lengths and band tables in captions go stale the moment the data moves, and nobody
+re-reads a caption to check. They are queried, or the sentence is written without them; a test
+enforces it across the dashboard and the methodology text.
 
 ---
+
+## Signals, and the score's own history
+
+**Signal thresholds live in the database (`signal_rules`), not in code.** One row per
+indicator: how far back to compare, how large a move must be to be reported, which direction is
+an improvement, and whether a band crossing counts. Changing a threshold is a seed edit.
+
+**Red and green are the indicator's own.** Reserves falling is a deterioration; an exchange rate
+rising is a depreciation; an EPRE risk score rising is worse; a governance score rising is
+better. The same signed change means opposite things across the register, which is why direction
+is data rather than an assumption in the code.
+
+**A band crossing is reported even when the move is small**, because that is the move that
+changes the composite. A crossing is judged against the indicator's own band table, except where
+a rule names another — the three governance scores share one table, so a crossing means the same
+thing whichever of them moved.
+
+**A signal is present tense.** A move is only news while the newest value is itself no older than
+its comparison window; a series that stopped publishing years ago has a "last move" forever, and
+that is a staleness problem for the worklist, not an alert.
+
+**The comparison follows the indicator's own rhythm.** Ninety days for a daily exchange rate, a
+year for anything annual — and if no observation exists near that point, there is no signal
+rather than a comparison against whatever happens to be nearest.
+
+**Quarters accumulate; the trend does not.** Every quarter the register scores is kept, and the
+History page shows all of them. The trend reads only the last four, and takes the most recent
+quarter whose score *differs* — so a market that fell and has since held still reads
+Deteriorating until four quarters have passed without a change.
+
+**Two inputs are held constant across the history** — the convertibility assessment and the
+expropriation flag. Both are single judgements with no quarterly history of their own, and
+rebuilt honestly there would be no composite anywhere before the assessment was imported. A
+constant shifts every quarter equally and leaves the comparison between them untouched; each
+stored row records that it was done.
+
+## Ingestion shape
+
+**Ask a source for every market in one request where it allows it.** The World Bank, WGI and
+Oxford ingestors send one request per indicator with all 54 markets in it. Fetching one country
+at a time is what makes a refresh take minutes and start timing out — the same data, 54 times
+the requests. FRED and the scraped sources are per-market by the source's own shape: a FRED
+series id encodes the country, and a scraped page is one market's page.
+
+**A batched response must be read whole.** Page size is set from the country count times the
+year span, and a response claiming more than one page is reported rather than silently
+truncated — losing page two would show as "this source does not publish that market".
 
 # Part C — Scoring rules
 

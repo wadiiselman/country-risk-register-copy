@@ -9,7 +9,11 @@
 base = "light"
 
 [server]
-headless = true
+# false, so `streamlit run` opens the dashboard in the default browser (Chrome
+# here) by itself - one command and the tab is there. Headless mode is still
+# available per run with `--server.headless true`, which the screenshot and
+# test scripts pass so they never steal focus.
+headless = false
 
 [browser]
 gatherUsageStats = false

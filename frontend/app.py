@@ -8,13 +8,48 @@ import plotly.express as px
 import plotly.graph_objects as go
 import sys
 import os
+import pathlib
 
 # Ensure backend modules can be imported
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
 from backend.db import get_db_connection
 from backend.changelog import has_value, is_voided
+from backend.signal_feed import (
+    NEW_WITHIN_DAYS as SIGNAL_NEW_DAYS,
+    load_rules as signal_rules,
+    signals_for,
+    summary as signal_summary,
+)
+from backend.score_history import (
+    COLUMNS as HISTORY_COLUMNS,
+    carried_note as _carried_note_for,
+    read_market as _rows_for_history,
+    ensure_history,
+    all_points as all_quarter_points,
+    read_quarter,
+    record_quarter,
+    stored_quarters,
+    trend_for_all,
+)
+from backend.scoring.quarter_history import (
+    countdown as quarter_countdown,
+    recent_quarters,
+)
+from backend.attention import (
+    INDICATORS as ATTENTION_INDICATORS,
+    INPUT as ATTENTION_INPUT,
+    REVIEW as ATTENTION_REVIEW,
+    indicator_status,
+    status_text,
+)
+from backend.source_comparison import (
+    GROUPS as SOURCE_GROUPS,
+    by_source_rows,
+    columns_for,
+)
 from backend.operating_reference_inputs import (
+    FX_SOURCE_PRIORITY,
     INPUT_INDICATORS as OR_INPUT_INDICATORS,
     gather_all as gather_operating_reference,
     reserves_resolutions as backend_reserves_resolutions,
@@ -26,8 +61,9 @@ from backend.expropriation import (
     flag_validity,
     precedent_window_start,
 )
-from backend.scoring.convertibility import ENTRY_REGISTRATION_CAP, k_score, rubric_level
+from backend.scoring.convertibility import ENTRY_REGISTRATION_CAP
 from backend.scoring.operating_reference import DIMENSIONS, EXPROPRIATION_CAP
+from backend.scoring.engine import calculate_operating_reference
 from backend.scoring.rating_history import (
     AgencyAction,
     classify_transitions,
@@ -44,6 +80,7 @@ from backend.scoring.band_score import (
     score_from_bands as score_reserves_cover,
 )
 from backend.scoring.depreciation import (
+    UNIT_BREAK_FACTOR,
     month_end_rates,
     rolling_depreciations,
     worst_depreciation,
@@ -53,6 +90,30 @@ from backend.scoring.oxford_rating_fallback import (
     equivalence as oxford_equivalence,
 )
 from backend.scoring.sovereign_selection import AgencyRating, select_sovereign_rating
+from backend.imports.repatriation_detail import (
+    assessment_for as repatriation_assessment,
+    questions_for as repatriation_questions,
+    sources_for as repatriation_sources,
+)
+from backend.repatriation_prompt import build_prompt as _repatriation_prompt_text
+from backend.scoring.repatriation import (
+    ANSWERS as REPATRIATION_ANSWERS,
+    QUESTIONS as REPATRIATION_QUESTIONS,
+    assess as repatriation_assess,
+    parse_answer as repatriation_parse,
+)
+from backend.scoring.te_cover import IMPLAUSIBLE_FACTOR
+from backend.scoring.trend import (
+    DETERIORATING as TREND_DETERIORATING,
+    IMPROVING as TREND_IMPROVING,
+    STABLE as TREND_STABLE,
+)
+
+# frontend/ is not a package, and Streamlit puts the script's own
+# directory on sys.path - but a test importing app.py by path would not,
+# so it is added explicitly rather than relying on how this is launched.
+sys.path.append(os.path.dirname(os.path.abspath(__file__)))
+import methodology  # noqa: E402  frontend/methodology.py
 
 # Setup Page Configuration
 st.set_page_config(
@@ -82,7 +143,16 @@ elif "_pending_nav_country" in st.session_state:
     st.session_state["nav_page"] = "Country Risk Profile"
     st.session_state["country_select"] = st.session_state.pop("_pending_nav_country")
 
-st.sidebar.markdown("### \N{BAR CHART} Macroeconomic Risk Dashboard")
+# The firm's mark at the top of the sidebar, above everything else - the same
+# placement as the compliance dashboard, so the two tools read as one set. The
+# file is found by glob rather than named with an extension, so replacing the
+# logo is dropping a new file into assets/.
+_LOGO = next((pathlib.Path(__file__).resolve().parent.parent / "assets")
+             .glob("africinvestgrp_logo.*"), None)
+if _LOGO is not None:
+    st.sidebar.image(str(_LOGO), width="stretch")
+    st.sidebar.markdown("<br>", unsafe_allow_html=True)
+
 
 # Appearance. LIGHT IS THE DEFAULT.
 #
@@ -351,6 +421,8 @@ def run_command(sql, params=None):
     # Every analyst write can move a dimension, so the gathered inputs are
     # recomputed on the next read rather than served from the cache.
     _operating_reference_all.clear()
+    _by_source_all.clear()
+    _quarterly_trends.clear()
 
 
 def run_commands(statements):
@@ -368,6 +440,8 @@ def run_commands(statements):
     finally:
         conn.close()
     _operating_reference_all.clear()
+    _by_source_all.clear()
+    _quarterly_trends.clear()
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -388,6 +462,70 @@ def _operating_reference_all():
         conn.close()
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def _quarterly_trends():
+    """Every market's trend, read from its own composite by quarter.
+
+    The quarters are computed once and STORED (backend/quarterly_composites.py):
+    each one reconstructs the whole register at a past quarter-end, which takes
+    about ten seconds, and the answer never changes afterwards because the data
+    it reads is append-only and dated. A quarter already stored costs one query.
+    """
+    conn = get_db_connection()
+    try:
+        built = ensure_history(conn, selected_methodology)
+        if built:
+            # Only ever on a fresh database or the first load of a new quarter.
+            st.toast(f"Built the composite history for {len(built)} quarter(s).")
+        return trend_for_all(conn, selected_methodology, _operating_reference_all())
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _by_source_all():
+    """Every market's figure from every source, one row each.
+
+    Around fifteen scans of v_latest_quantitative_observations plus a
+    volatility computation per source, so the RESULT is cached exactly as the
+    gatherer's is - and cleared by the same writes, since an analyst entry can
+    change what a column shows.
+    """
+    conn = get_db_connection()
+    try:
+        return by_source_rows(conn, _operating_reference_all())
+    finally:
+        conn.close()
+
+
+def _quarter_countdown_notice():
+    """How long this quarter has left, red when the window is closing.
+
+    [user, 2026-09-27] The quarter that is running is the one being scored: when
+    it closes, whatever was last calculated inside it becomes history and cannot
+    be revised. So the last days before a quarter-end are the window for
+    refreshing the sources, and the notice turns red inside them.
+
+    Everything here is computed from the day, never dated in code: on 1 January
+    2027 it counts down to the end of Q1 2027 without being told.
+    """
+    c = quarter_countdown(datetime.date.today())
+    days = c["days_left"]
+    when = ("today" if days == 0 else "tomorrow" if days == 1
+            else f"in {days} days")
+    if c["urgent"]:
+        st.error(
+            f"**{c['label']} ends {when}** ({c['end']:%d %b %Y}). Whatever is "
+            f"calculated last inside this quarter is what the register keeps for "
+            f"it. Refresh the sources and recalculate from **Data Ingestion Audit** "
+            f"before it closes \N{EM DASH} after that the next figures belong to "
+            f"{c['next_label']}.")
+    else:
+        st.info(
+            f"**{c['label']} ends {when}** ({c['end']:%d %b %Y}). The last "
+            f"calculation inside a quarter is the one it keeps.")
+
+
 def _composite_band(value):
     """(band, qualitative assessment) for a composite, from tier_thresholds."""
     if value is None:
@@ -400,6 +538,52 @@ def _composite_band(value):
             return t.tier_name, t.qualitative_assessment
     return None, None
 
+
+_TREND_TONE = {"Improving": "ok", "Stable": "neutral", "Deteriorating": "input"}
+
+
+def _trend_marker_card(inputs, key):
+    """This indicator, now against a year earlier - for the section it lives in.
+
+    key is rating / reserves / currency. The comparison is twelve months back
+    (seed: TREND_WINDOW_DAYS), and the card says what was compared.
+
+    NOT the market's trend. That is read from the composite's own history by
+    quarter (backend/score_history.py) and shown once, in the header. These
+    cards answer a narrower question - did THIS indicator move over the year -
+    which is what someone reading the reserves section wants to know, and they
+    stay in their sections for that reason [user, 2026-09-28].
+    """
+    if inputs is None:
+        return None
+    t = inputs["trend"]
+    m = t["markers"][key]
+    dash = "\N{EM DASH}"
+    arrow = " \N{RIGHTWARDS ARROW} "
+    since = t.get("compared_with") or dash
+
+    def num(v, fmt):
+        return dash if v is None else fmt.format(v)
+
+    if key == "rating":
+        title = "Rating, against a year earlier"
+        sub = (f"{m['then'] or dash} ({m['outlook_then'] or 'no outlook'}) on {since}" + arrow
+               + f"{m['now'] or dash} ({m['outlook_now'] or 'no outlook'}) now")
+    elif key == "reserves":
+        title = "Reserve cover, against a year earlier"
+        sub = (f"{num(m['then'], '{:.2f}')} months ({m.get('then_as_of') or dash})" + arrow
+               + f"{num(m['now'], '{:.2f}')} ({m.get('now_as_of') or dash}) \N{MIDDLE DOT} same source, "
+               f"a year apart \N{MIDDLE DOT} moves on more than {num(m['threshold'], '{:g}')} month"
+               + (" \N{MIDDLE DOT} LATEST FIGURE PREDATES THE WINDOW" if m.get("dated") else ""))
+    else:
+        title = "Currency, against a year earlier"
+        sub = (f"worst {DEPRECIATION_WINDOW_MONTHS}-month depreciation "
+               f"{num(m['then'], '{:.1f}')}% a year earlier" + arrow
+               + f"{num(m['now'], '{:.1f}')}% now \N{MIDDLE DOT} breach above "
+               f"{num(m['threshold'], '{:g}')}%")
+    return {"title": title, "value": m["value"] or "not computable",
+            "sub": sub if m["value"] else sub + " \N{MIDDLE DOT} a figure is missing",
+            "tone": _TREND_TONE.get(m["value"], "neutral")}
 
 def _dimension_cards(inputs):
     """The four dimension cards - I, J, K, L - each saying what it rests on."""
@@ -453,132 +637,8 @@ def _dimension_cards(inputs):
             card("K", "Convertibility & transfer", k_sub), card("L", "Regulatory", l_sub)]
 
 
-_TREND_TONE = {"Improving": "ok", "Stable": "neutral", "Deteriorating": "input"}
 
 
-def _trend_marker_card(inputs, key):
-    """One trend marker as a card, for the section its data lives in.
-
-    key is rating / reserves / currency. The comparison is twelve months back
-    (seed: TREND_WINDOW_DAYS), and the card says what was compared.
-    """
-    if inputs is None:
-        return None
-    t = inputs["trend"]
-    m = t["markers"][key]
-    dash = "\N{EM DASH}"
-    arrow = " \N{RIGHTWARDS ARROW} "
-    since = t.get("compared_with") or dash
-
-    def num(v, fmt):
-        return dash if v is None else fmt.format(v)
-
-    if key == "rating":
-        title = "Trend marker \N{MIDDLE DOT} rating action or outlook"
-        sub = (f"{m['then'] or dash} ({m['outlook_then'] or 'no outlook'}) on {since}" + arrow
-               + f"{m['now'] or dash} ({m['outlook_now'] or 'no outlook'}) now")
-    elif key == "reserves":
-        title = "Trend marker \N{MIDDLE DOT} reserve cover"
-        sub = (f"{num(m['then'], '{:.2f}')} months ({m.get('then_as_of') or dash})" + arrow
-               + f"{num(m['now'], '{:.2f}')} ({m.get('now_as_of') or dash}) \N{MIDDLE DOT} same source, "
-               f"a year apart \N{MIDDLE DOT} moves on more than {num(m['threshold'], '{:g}')} month"
-               + (" \N{MIDDLE DOT} LATEST FIGURE PREDATES THE WINDOW" if m.get("dated") else ""))
-    else:
-        title = "Trend marker \N{MIDDLE DOT} currency"
-        sub = (f"worst {DEPRECIATION_WINDOW_MONTHS}-month depreciation "
-               f"{num(m['then'], '{:.1f}')}% a year earlier" + arrow
-               + f"{num(m['now'], '{:.1f}')}% now \N{MIDDLE DOT} breach above "
-               f"{num(m['threshold'], '{:g}')}%")
-    return {"title": title, "value": m["value"] or "not computable",
-            "sub": sub if m["value"] else sub + " \N{MIDDLE DOT} a figure is missing",
-            "tone": _TREND_TONE.get(m["value"], "neutral")}
-
-# HEADER
-st.markdown(
-    """
-    <div class="dashboard-header">
-        <div class="header-title">🌍 Country Risk Register & Dashboard</div>
-        <div class="header-subtitle">Internal risk monitoring, transparent methodologies, and complete audit trail.</div>
-    </div>
-    """,
-    unsafe_allow_html=True
-)
-
-# Sidebar filters
-
-# Fetch countries & methodologies
-countries_df = run_query("SELECT iso_code, name FROM countries ORDER BY name;")
-# Only methodologies that can actually SCORE a country are offered.
-#
-# A methodology needs tier thresholds to turn a composite into a band, so
-# their absence is what distinguishes a scoring methodology from a version
-# that exists only to hold a band table - v1.1.0-fx-volatility-draft parks
-# the FX volatility bands in seed data without being scored from. Without
-# this filter it sorted to the top (newest first) and became the default,
-# and every country rendered with a null composite.
-methodologies_df = run_query(
-    """
-    SELECT m.version, m.name
-    FROM methodologies m
-    WHERE EXISTS (SELECT 1 FROM tier_thresholds t
-                  WHERE t.methodology_version = m.version)
-    ORDER BY m.created_at DESC;
-    """
-)
-
-if countries_df.empty or methodologies_df.empty:
-    st.error("No reference data found. Please run the seed.sql database seeds first.")
-    st.stop()
-
-# The methodology is DERIVED, not chosen.
-#
-# There is exactly one version that can score - a methodology needs tier
-# thresholds to turn a composite into a band, and the only other version
-# exists solely to hold the FX volatility band table. Offering a dropdown
-# with one real option asked the analyst to make a choice that does not
-# exist, and offering the draft alongside it was actively dangerous: it
-# sorted newest-first, became the default, and rendered every composite
-# null. The filter above (tier_thresholds EXISTS) is what keeps that from
-# recurring; this line just takes the newest that qualifies.
-selected_methodology = methodologies_df["version"].iloc[0]
-
-# Navigation - "All Countries" first so it's the default landing view.
-#
-# The Analyst Entry Center is gone. Everything an analyst entered there -
-# the expropriation flag, the event log, Transfer & Repatriation - now sits
-# in the Country Risk Profile beside the indicator it concerns, because
-# that is where the analyst is looking when they notice something is wrong.
-# A separate data-entry page meant leaving the evidence to go and type.
-#
-# Change Log is its own page rather than a panel: it is per-country history
-# plus undo, and it needs the room.
-page = st.sidebar.radio(
-    "Navigate Page",
-    ["All Countries", "Country Risk Profile", "Change Log", "Data Ingestion Audit"],
-    key="nav_page"
-)
-
-# The country is a plain dropdown, in the sidebar, always visible.
-#
-# It was briefly a two-step "Change country" button on the profile page.
-# That was worse: switching market is the single most common thing anyone
-# does here, and it cost a click and a page state to get to a list that
-# could simply be shown.
-selected_country_code = st.sidebar.selectbox(
-    "Country",
-    options=list(countries_df["iso_code"]),
-    format_func=lambda x: countries_df[countries_df["iso_code"] == x]["name"].values[0],
-    key="country_select",
-)
-
-# The analyst identity every write is stamped with. Still the placeholder
-# UUID (SPEC.md, "Known issues": the audit trail is not real until identity
-# is), but now referenced from ONE constant instead of being retyped at each
-# INSERT, so there is a single line to change when identity arrives.
-ANALYST_ID = "00000000-0000-0000-0000-000000000000"
-
-# ----------------- PAGE 0: ALL COUNTRIES (default landing view) -----------------
-@st.dialog("Edit indicator value")
 def _edit_indicator_dialog(country_code, indicator_code, indicator_name):
     """A modal for correcting one indicator, or filling a gap in it.
 
@@ -1170,6 +1230,92 @@ def _reserves_resolutions():
         conn.close()
 
 
+# HEADER
+st.markdown(
+    """
+    <div class="dashboard-header">
+        <div class="header-title">🌍 Country Risk Register & Dashboard</div>
+        <div class="header-subtitle">Internal risk monitoring, transparent methodologies, and complete audit trail.</div>
+    </div>
+    """,
+    unsafe_allow_html=True
+)
+
+# Sidebar filters
+
+# Fetch countries & methodologies
+countries_df = run_query("SELECT iso_code, name FROM countries ORDER BY name;")
+# Only methodologies that can actually SCORE a country are offered.
+#
+# A methodology needs tier thresholds to turn a composite into a band, so
+# their absence is what distinguishes a scoring methodology from a version
+# that exists only to hold a band table - v1.1.0-fx-volatility-draft parks
+# the FX volatility bands in seed data without being scored from. Without
+# this filter it sorted to the top (newest first) and became the default,
+# and every country rendered with a null composite.
+methodologies_df = run_query(
+    """
+    SELECT m.version, m.name
+    FROM methodologies m
+    WHERE EXISTS (SELECT 1 FROM tier_thresholds t
+                  WHERE t.methodology_version = m.version)
+    ORDER BY m.created_at DESC;
+    """
+)
+
+if countries_df.empty or methodologies_df.empty:
+    st.error("No reference data found. Please run the seed.sql database seeds first.")
+    st.stop()
+
+# The methodology is DERIVED, not chosen.
+#
+# There is exactly one version that can score - a methodology needs tier
+# thresholds to turn a composite into a band, and the only other version
+# exists solely to hold the FX volatility band table. Offering a dropdown
+# with one real option asked the analyst to make a choice that does not
+# exist, and offering the draft alongside it was actively dangerous: it
+# sorted newest-first, became the default, and rendered every composite
+# null. The filter above (tier_thresholds EXISTS) is what keeps that from
+# recurring; this line just takes the newest that qualifies.
+selected_methodology = methodologies_df["version"].iloc[0]
+
+# Navigation - "All Countries" first so it's the default landing view.
+#
+# The Analyst Entry Center is gone. Everything an analyst entered there -
+# the expropriation flag, the event log, Transfer & Repatriation - now sits
+# in the Country Risk Profile beside the indicator it concerns, because
+# that is where the analyst is looking when they notice something is wrong.
+# A separate data-entry page meant leaving the evidence to go and type.
+#
+# Change Log is its own page rather than a panel: it is per-country history
+# plus undo, and it needs the room.
+page = st.sidebar.radio(
+    "Navigate Page",
+    ["All Countries", "Country Risk Profile", "Signals", "History",
+     "Change Log", "Data Ingestion Audit"],
+    key="nav_page"
+)
+
+# The country is a plain dropdown, in the sidebar, always visible.
+#
+# It was briefly a two-step "Change country" button on the profile page.
+# That was worse: switching market is the single most common thing anyone
+# does here, and it cost a click and a page state to get to a list that
+# could simply be shown.
+selected_country_code = st.sidebar.selectbox(
+    "Country",
+    options=list(countries_df["iso_code"]),
+    format_func=lambda x: countries_df[countries_df["iso_code"] == x]["name"].values[0],
+    key="country_select",
+)
+
+# The analyst identity every write is stamped with. Still the placeholder
+# UUID (SPEC.md, "Known issues": the audit trail is not real until identity
+# is), but now referenced from ONE constant instead of being retyped at each
+# INSERT, so there is a single line to change when identity arrives.
+ANALYST_ID = "00000000-0000-0000-0000-000000000000"
+
+
 if page == "All Countries":
     st.title("🌍 All Countries")
     st.caption(f"{len(countries_df)} markets · four scored dimensions, expropriation flag, composite · click a row for the country profile")
@@ -1196,12 +1342,23 @@ if page == "All Countries":
         lambda v: _composite_band(v)[0] if pd.notna(v) else None)
     base_df["missing"] = base_df["iso_code"].map(
         lambda i: ", ".join(dict(DIMENSIONS)[m] for m in (_or(i, "composite", "missing") or [])))
-    base_df["trend"] = base_df["iso_code"].map(lambda i: _or(i, "trend", "value"))
+    # Trend and appetite tier read the COMPOSITE'S OWN HISTORY, by quarter
+    # [user, 2026-09-27] - the same verdict the profile header shows. The
+    # gatherer still computes its three input markers; they are no longer what
+    # the register reports as the trend.
+    _q_trends = _quarterly_trends()
+    base_df["trend"] = base_df["iso_code"].map(
+        lambda i: (_q_trends.get(i) or {}).get("trend"))
     base_df["dep36"] = base_df["iso_code"].map(lambda i: _or(i, "components", "depreciation_36m", "value"))
     base_df["dep36_score"] = base_df["iso_code"].map(lambda i: _or(i, "components", "depreciation_36m", "score"))
     base_df["vol_score"] = base_df["iso_code"].map(lambda i: _or(i, "components", "volatility", "score"))
     base_df["currency_score"] = base_df["iso_code"].map(lambda i: _or(i, "components", "currency"))
-    base_df["appetite_tier"] = base_df["iso_code"].map(lambda i: _or(i, "appetite_tier"))
+    base_df["appetite_tier"] = base_df["iso_code"].map(
+        lambda i: (_q_trends.get(i) or {}).get("appetite_tier"))
+    base_df["score_history"] = base_df["iso_code"].map(
+        lambda i: " · ".join(
+            f"{label} {value:.1f}" for label, value in
+            ((_q_trends.get(i) or {}).get("points") or []) if value is not None))
     base_df["capped"] = base_df["iso_code"].map(
         lambda i: bool(_or(i, "composite", "capped")))
 
@@ -1323,7 +1480,7 @@ if page == "All Countries":
         for iso, frame in fx_all.groupby("country_code"):
             by_source = {src: list(zip(g["as_of_date"], g["value"]))
                          for src, g in frame.groupby("source_code")}
-            _, rates = choose_series(by_source, ["FRANKFURTER", "IMF_ER"])
+            _, rates = choose_series(by_source, FX_SOURCE_PRIORITY)
             if not rates:
                 continue
             freq = infer_frequency(rates)
@@ -1373,53 +1530,94 @@ if page == "All Countries":
     reg_df = reg_df.sort_values(by="overall_score", na_position="last")
 
 
-    # Filters
-    # Filters, in two rows. With 54 markets the register is no longer a list
-    # you can read end to end, and the questions people bring to it are
-    # "which markets are volatile", "which do we barely have data for" -
-    # neither of which the composite answers.
-    # Appetite tier and Status filters removed with their columns: both rest
-    # on the workbook and are pending confirmation with the supervisor, and
-    # a filter on a hidden value would narrow the table invisibly.
-    filt_col1, filt_col2, filt_col3 = st.columns([2, 1, 1])
-    with filt_col1:
-        search_text = st.text_input("Search country", placeholder="Name or ISO code...")
-    with filt_col2:
-        res_filter = st.selectbox(
-            "Reserves cover",
-            ["Any", "Needs analyst input", "Needs review", "OK"],
-            help="Needs analyst input: no usable figure from any source. "
-                 "Needs review: Oxford cannot stand, so the newest fallback is used "
-                 "(FRED, calculated, World Bank) - a different basis that can sit in "
-                 "another band - or every figure is out of date.")
-    with filt_col3:
-        cov_filter = st.selectbox(
-            "Data coverage",
-            ["Any", "Complete (9/9)", "Partial (5-8)", "Thin (<5)"],
-            help="How many of the nine collected indicators this market has.")
+    # ---- Filters -----------------------------------------------------------
+    #
+    # Reorganised 2026-09-27 [user]. The register had ONE filter of this kind,
+    # on reserves, and it was the most used control on the page; the single
+    # flat "needs attention" list that briefly replaced it answered "is
+    # something wrong here?" when the question people bring is "which markets'
+    # RESERVES need me?". So every indicator that can have a state now has the
+    # reserves filter's own three choices, and the banner that summed them up
+    # is gone - the worklist is the filter, not a paragraph above it.
+    #
+    # Dropped with it: "Data coverage", which counted indicators rather than
+    # answering anything, and "FX volatility", which filtered on a figure the
+    # methodology deliberately does not score.
+    for _c in ("flag", "precedents"):
+        if _c not in reg_df.columns:
+            reg_df[_c] = pd.NA
+    reg_df["status"] = reg_df["iso_code"].map(
+        lambda i: indicator_status(_or_all.get(i) or {}))
+    reg_df["status_text"] = reg_df["iso_code"].map(
+        lambda i: status_text(_or_all.get(i) or {}))
 
-    f2a, f2b = st.columns([3, 1])
-    with f2a:
+    # Band and tier options come from the seeded tables in their own order, so
+    # a band renamed or a tier added in db/seed.sql appears here by itself.
+    _band_names = run_query(
+        "SELECT tier_name FROM tier_thresholds WHERE methodology_version = ? "
+        "ORDER BY lower_bound DESC;", (selected_methodology,))["tier_name"].tolist()
+    _tier_names = run_query(
+        "SELECT tier_name FROM appetite_tiers WHERE methodology_version = ? "
+        "ORDER BY sort_order;", (selected_methodology,))["tier_name"].tolist()
+    if not _tier_names:
+        _tier_names = sorted(reg_df["appetite_tier"].dropna().unique().tolist())
+
+    # One 4-column grid throughout, in two groups: FIND (which markets am I
+    # looking at) and WORKLIST (which of them need me). Ten controls in a
+    # ragged stack read as a wall; the same ten on one grid, with a line and a
+    # label between the groups, read as two questions.
+    f1, f2, f3, f4 = st.columns(4)
+    with f1:
+        search_text = st.text_input("Search country", placeholder="Name or ISO code...")
+    with f2:
         regions = sorted({str(r).split("/")[0].strip()
                           for r in reg_df["region"].dropna()})
         region_filter = st.multiselect("Region / bloc", regions,
                                        placeholder="All regions")
-    with f2b:
-        vol_filter = st.selectbox(
-            "FX volatility",
-            ["Any", "Low (<5%)", "Moderate (5-15%)", "High (>15%)", "Not available"])
+    with f3:
+        band_filter = st.multiselect("Risk band", _band_names, placeholder="Any band")
+    with f4:
+        tier_filter = st.multiselect("Appetite tier", _tier_names,
+                                     placeholder="Any tier")
 
-    # The analyst's worklist, stated up front. The flag exists to prompt
-    # input, and a count nobody sees until they filter prompts nothing.
-    _n_input = int((reg_df["reserves_flag"] == "INPUT_NEEDED").sum())
-    _n_review = int((reg_df["reserves_flag"] == "REVIEW").sum())
-    if _n_input or _n_review:
-        st.info(
-            f"**Reserves cover needs attention:** {_n_input} market(s) have no "
-            f"usable figure from any source and need an analyst entry; "
-            f"{_n_review} rest on a fallback basis and should be reviewed. "
-            f"Use the **Reserves cover** filter to work through them."
-        )
+    f5, f6, _f7, _f8 = st.columns(4)
+    with f5:
+        trend_filter = st.multiselect(
+            "Trend", [TREND_IMPROVING, TREND_STABLE, TREND_DETERIORATING],
+            placeholder="Any trend")
+    with f6:
+        exp_filter = st.selectbox(
+            "Expropriation flag",
+            ["Any", "Y \N{EM DASH} valid, caps the composite",
+             "Y \N{EM DASH} not valid, no precedent", "N", "Not recorded"],
+            help="A Y with no recorded precedent inside the methodology window "
+                 "is not valid and does not cap the composite - it is an "
+                 "assertion waiting for its evidence.")
+
+    # One status filter per indicator, each reading the same three choices, each
+    # counting its own markets so the control IS the worklist.
+    st.markdown(
+        "<div style='margin:0.9rem 0 0.2rem;font-size:0.78rem;letter-spacing:.05em;"
+        "text-transform:uppercase;opacity:.65'>Worklist — what needs a "
+        "person</div>", unsafe_allow_html=True)
+    _status_filters = {}
+    _status_cols = st.columns(len(ATTENTION_INDICATORS))
+    for _col, (_key, (_label, _)) in zip(_status_cols, ATTENTION_INDICATORS.items()):
+        _counts = {}
+        for _s in reg_df["status"]:
+            _counts[_s[_key]] = _counts.get(_s[_key], 0) + 1
+        with _col:
+            _status_filters[_key] = st.selectbox(
+                _label,
+                ["All",
+                 f"Needs review ({_counts.get(ATTENTION_REVIEW, 0)})",
+                 f"Needs input ({_counts.get(ATTENTION_INPUT, 0)})"],
+                key=f"status_filter_{_key}",
+                help="Needs review: a value stands on a weaker basis than usual "
+                     "- a fallback source, a rating that is not an agency's "
+                     "current judgement, one limb of two, a floor rather than a "
+                     "finding. Needs input: no figure at all, so somebody has to "
+                     "enter one.")
 
     filtered_df = reg_df
     if search_text.strip():
@@ -1428,31 +1626,33 @@ if page == "All Countries":
             filtered_df["name"].str.lower().str.contains(q, na=False)
             | filtered_df["iso_code"].str.lower().str.contains(q, na=False)
         ]
-    if res_filter != "Any":
-        _want = {"Needs analyst input": "INPUT_NEEDED", "Needs review": "REVIEW",
-                 "OK": "OK"}[res_filter]
-        filtered_df = filtered_df[filtered_df["reserves_flag"] == _want]
     if region_filter:
         filtered_df = filtered_df[filtered_df["region"].apply(
             lambda r: str(r).split("/")[0].strip() in region_filter)]
-    if vol_filter != "Any":
-        v = filtered_df["fx_volatility"]
-        if vol_filter == "Low (<5%)":
-            filtered_df = filtered_df[v < 5]
-        elif vol_filter == "Moderate (5-15%)":
-            filtered_df = filtered_df[(v >= 5) & (v < 15)]
-        elif vol_filter == "High (>15%)":
-            filtered_df = filtered_df[v >= 15]
+    if band_filter:
+        filtered_df = filtered_df[filtered_df["tier_name"].isin(band_filter)]
+    if tier_filter:
+        filtered_df = filtered_df[filtered_df["appetite_tier"].isin(tier_filter)]
+    if trend_filter:
+        filtered_df = filtered_df[filtered_df["trend"].isin(trend_filter)]
+    if exp_filter != "Any":
+        _is_y = filtered_df["flag"] == 1
+        _has_precedent = pd.to_numeric(filtered_df["precedents"],
+                                       errors="coerce").fillna(0) > 0
+        if exp_filter.startswith("Y") and "not valid" in exp_filter:
+            filtered_df = filtered_df[_is_y & ~_has_precedent]
+        elif exp_filter.startswith("Y"):
+            filtered_df = filtered_df[_is_y & _has_precedent]
+        elif exp_filter == "N":
+            filtered_df = filtered_df[filtered_df["flag"] == 0]
         else:
-            filtered_df = filtered_df[v.isna()]
-    if cov_filter != "Any":
-        cvg = filtered_df["coverage"]
-        if cov_filter == "Complete (9/9)":
-            filtered_df = filtered_df[cvg >= 9]
-        elif cov_filter == "Partial (5-8)":
-            filtered_df = filtered_df[(cvg >= 5) & (cvg < 9)]
-        else:
-            filtered_df = filtered_df[cvg < 5]
+            filtered_df = filtered_df[filtered_df["flag"].isna()]
+    for _key, _choice in _status_filters.items():
+        if _choice.startswith("All"):
+            continue
+        _want = ATTENTION_REVIEW if _choice.startswith("Needs review") else ATTENTION_INPUT
+        filtered_df = filtered_df[filtered_df["status"].map(
+            lambda s, _k=_key, _w=_want: s.get(_k) == _w)]
 
     if filtered_df.empty:
         st.info("No countries match the current filters.")
@@ -1474,6 +1674,13 @@ if page == "All Countries":
             # so missing values render as blank instead of "4.0"/NaN.
             return _num(name, 0).astype("Int64")
 
+        # Reorganised 2026-09-27 [user]: identity, then the composite view,
+        # then the four dimensions, then what qualifies them (flag, missing
+        # dimension, what needs attention), then the reserves and currency
+        # detail behind dimension J. The raw per-SOURCE figures that used to
+        # trail this table - reserves stock, GDP, CPI, the agency ratings as
+        # one string, EPRE, trade credit - moved to "Indicators by source"
+        # below, where each source has its own column and can be compared.
         display_df = pd.DataFrame({
             "Country": filtered_df["name"],
             "Region": filtered_df["region"].fillna(""),
@@ -1482,7 +1689,6 @@ if page == "All Countries":
             "Band": filtered_df["tier_name"].fillna(""),
             "Trend": filtered_df["trend"].fillna(""),
             "Appetite tier": filtered_df["appetite_tier"].fillna(""),
-            "Missing": filtered_df["missing"].fillna(""),
             "Sovereign": _dim_col("dim_I"),
             "External & currency": _dim_col("dim_J"),
             "Convertibility & transfer": _dim_col("dim_K"),
@@ -1496,27 +1702,18 @@ if page == "All Countries":
                             else "Y - not valid, no precedent")
                            if r.get("flag") == 1 else ("N" if r.get("flag") == 0 else "")),
                 axis=1),
-            "FX Reserves (mo)": _num("reserves_months", 2),
-            "Reserves As Of": filtered_df.get(
+            "Missing": filtered_df["missing"].fillna(""),
+            "Needs attention": filtered_df["status_text"],
+            "Reserves (mo)": _num("reserves_months", 2),
+            "Reserves as of": filtered_df.get(
                 "reserves_as_of", pd.Series(dtype=object)).map(_period_of).fillna(""),
             "Reserves status": filtered_df.get(
                 "reserves_status", pd.Series(dtype=object)).fillna(""),
-            "FX vol %": _num("fx_volatility", 1),
             # Operating Reference: worst rolling window, % of value lost.
             f"Worst {DEPRECIATION_WINDOW_MONTHS}m depreciation %": _num("fx_depreciation", 1),
-            "Depreciation score": _dim_col("fx_dep_score"),
             f"{_dep36_months()}m depreciation %": _num("dep36", 1),
-            f"{_dep36_months()}m depreciation score": _dim_col("dep36_score"),
             "Currency score": _dim_col("currency_score"),
-            "Reserves USDmn": _num("RESERVES_FX_USD", 0),
-            "GDP %": _num("GDP_GROWTH", 1),
-            "CPI %": _num("INFLATION", 1),
-            "Agency ratings": (filtered_df["ratings"].fillna("")
-                               if "ratings" in filtered_df.columns
-                               else pd.Series(dtype=object)),
-            "Oxford EPRE": _num("SOVEREIGN_RATING_EPRE", 1),
-            "Trade credit": _num("TRADE_CREDIT_RISK", 0),
-            "Data": _num("coverage", 0).astype("Int64"),
+            "Indicators held": _num("coverage", 0).astype("Int64"),
         })
 
         _download_table(display_df, "country_risk_register", "dl_register",
@@ -1540,140 +1737,242 @@ if page == "All Countries":
             "Click a row to open that country's profile. **Composite** follows the Operating Reference: the "
             f"mean of the four dimensions rounded to one decimal, capped at {EXPROPRIATION_CAP} where a VALID "
             "expropriation flag stands. A market missing any dimension has no composite, and **Missing** names it. "
-            "**Trend** compares each marker with a year earlier; **Appetite tier** follows from the composite "
-            "and the trend. "
-            "FX Reserves is the RESOLVED months of cover: Oxford's latest *measured* figure where it is recent "
+            "**Trend** reads the composite's own history by quarter and reports the most recent change; "
+            "**Appetite tier** follows from the composite and that trend. **Needs attention** names any "
+            "indicator that needs review (a value on a weaker basis) or input (no value at all). "
+            "**Reserves (mo)** is the RESOLVED months of cover: Oxford's latest *measured* figure where it is recent "
             "enough, otherwise the newest fallback (FRED, calculated from reserves and imports, World Bank), "
             "and an out-of-date figure only as a flagged last resort. **Reserves status** says which \u2014 a currency-union member "
             "is marked as a national estimate with its union named, and \u270e marks a market waiting for an "
-            "analyst entry."
+            "analyst entry. Every source's own figure is in **Indicators by source** below."
         )
 
-    # ---- Reserves: every source, side by side -------------------------
+    # ---- Column reference ----------------------------------------------
     #
-    # Added 2026-09-17 for the Operating Reference review. The scored figure
-    # is Oxford's goods-basis ratio; the Operating Reference names the World
-    # Bank WDI series instead. They disagree by a band or more for most
-    # markets, so the choice is a methodology decision and this table is the
-    # evidence for it - not a step towards making it quietly.
-    with st.expander("Reserves cover \N{EM DASH} every source, side by side", expanded=False):
-        _cmp_bands = _reserves_bands()
-
-        def _cmp_band(value):
-            score = score_reserves_cover(value, _cmp_bands) if value is not None else None
-            return f"{score:.0f}" if score is not None else ""
-
-        _src = run_query(
-            """
-            SELECT qo.country_code, sim.indicator_code, sim.source_code,
-                   qo.value, qo.as_of_date
-            FROM v_latest_quantitative_observations qo
-            JOIN source_indicator_mappings sim
-              ON qo.source_indicator_mapping_id = sim.id
-            WHERE qo.is_forecast = 0
-              AND sim.indicator_code IN ('RESERVES_MONTHS_IMPORT',
-                                         'RESERVES_MONTHS_IMPORT_GS',
-                                         'RESERVES_MONTHS_IMPORT_WDI',
-                                         'RESERVES_MONTHS_IMPORT_IMF');
-            """
-        )
-        # Latest measured point per (market, indicator): the frame carries a
-        # market's whole history, and the newest is the only one comparable.
-        latest = {}
-        if not _src.empty:
-            for row in _src.sort_values("as_of_date").itertuples():
-                latest[(row.country_code, row.indicator_code)] = (row.value, row.as_of_date)
-
-        def _val(iso, code):
-            return latest.get((iso, code), (None, None))
-
-        _rows = []
-        for _, country in countries_df.iterrows():
-            iso = country["iso_code"]
-            resolved = _res_map.get(iso) or {}
-            ox_v, ox_d = _val(iso, "RESERVES_MONTHS_IMPORT")
-            wd_v, wd_d = _val(iso, "RESERVES_MONTHS_IMPORT_WDI")
-            fr_v, fr_d = _val(iso, "RESERVES_MONTHS_IMPORT_GS")
-            im_v, im_d = _val(iso, "RESERVES_MONTHS_IMPORT_IMF")
-            _rows.append({
-                "Country": country["name"],
-                "Scored figure": (round(resolved["value"], 2)
-                                  if resolved.get("value") is not None else None),
-                "Score": _cmp_band(resolved.get("value")),
-                "Basis": _reserves_status_text(resolved) if resolved else "",
-                "Oxford (goods)": round(ox_v, 2) if ox_v is not None else None,
-                "Oxford score": _cmp_band(ox_v),
-                "World Bank WDI": round(wd_v, 2) if wd_v is not None else None,
-                "WDI year": str(wd_d)[:4] if wd_d else "",
-                "WDI score": _cmp_band(wd_v),
-                "FRED (goods+services)": round(fr_v, 2) if fr_v is not None else None,
-                "FRED score": _cmp_band(fr_v),
-                "IMF ARA": round(im_v, 2) if im_v is not None else None,
-                "IMF year": str(im_d)[:4] if im_d else "",
-            })
-        _cmp_df = pd.DataFrame(_rows)
-
-        _both = _cmp_df[(_cmp_df["Oxford score"] != "") & (_cmp_df["WDI score"] != "")]
-        _differ = int((_both["Oxford score"] != _both["WDI score"]).sum())
-        _stale = int(sum(1 for r in _rows
-                         if r["WDI year"] and int(r["WDI year"]) < datetime.date.today().year - 2))
-        st.markdown(
-            f"**{len(_both)}** markets carry both an Oxford and a World Bank figure, and "
-            f"**{_differ}** of them land in a different band. **{_stale}** of the World Bank "
-            f"vintages are more than two years old. The Operating Reference names the World "
-            f"Bank series; the register scores Oxford's. Nothing in this table scores anything "
-            f"\N{EM DASH} it is here so the choice between them is made on the numbers."
-        )
-        st.dataframe(_cmp_df, width="stretch", hide_index=True)
-        _download_table(_cmp_df, "reserves_source_comparison", "dl_res_cmp",
-                        sheet_name="Reserves by source")
-        st.caption(
-            "**Oxford** \N{EM DASH} foreign-exchange reserves over goods imports, the measure "
-            "SPEC section 5 names. **World Bank (WDI FI.RES.TOTL.MO)** \N{EM DASH} total "
-            "reserves including gold and SDRs over goods AND services imports; broader "
-            "coverage, older vintages. **FRED** \N{EM DASH} the IMF AFRREO ready-made ratio, "
-            "also goods and services. **IMF ARA** \N{EM DASH} the IMF's own reserve-adequacy "
-            "ratio. A market can sit in a different band under each, which is why the basis "
-            "is named everywhere a figure appears."
-        )
-
+    # Directly under the table it describes [user, 2026-09-27]. It used to sit
+    # below the source comparison, three screens from the columns it explains.
     with st.expander("Column reference"):
         st.markdown(
             f"- **Composite** \N{EM DASH} the average of the four dimensions rounded to one decimal, capped at "
             f"{EXPROPRIATION_CAP} by a valid flag; blank until all four dimensions exist\n"
-            "- **Trend** \N{EM DASH} three markers against a year earlier (rating action or outlook, reserve "
-            "cover, currency): Improving with two improving and none deteriorating, Deteriorating the other "
-            "way round, otherwise Stable; blank where a marker cannot be computed; a recorded named event "
-            "overrides it\n"
-            "- **Appetite tier** \N{EM DASH} ExCo pre-approval, Enhanced monitoring, High risk - IC "
-            "notification or Standard, from the seeded tier table\n"
-            "- **Band** \N{EM DASH} Excellent / Good / Moderate / High risk, from the seeded band table\n"
+            "- **Band** \N{EM DASH} the composite's descriptive band, from the seeded band table\n"
+            "- **Trend** \N{EM DASH} the composite recomputed at each of the last four quarter-ends and "
+            "compared with today: the verdict takes the most recent quarter whose score DIFFERS, so a market "
+            "that fell and has since held still reads Deteriorating. Blank until there are two scores to "
+            "compare\n"
+            "- **Appetite tier** \N{EM DASH} the process consequence, from the seeded tier table\n"
             "- **Sovereign** \N{EM DASH} ROUNDDOWN of the average of the rating band and political "
             "stability; political stability alone where no rating exists\n"
             "- **External & currency** \N{EM DASH} ROUNDDOWN of the average of reserve cover and "
-            f"worst {DEPRECIATION_WINDOW_MONTHS}-month depreciation\n"
+            "the currency score\n"
             "- **Convertibility & transfer** \N{EM DASH} the repatriation risk assessment's score, or a "
             "later analyst judgement on the written rubric\n"
             "- **Regulatory** \N{EM DASH} ROUNDDOWN of the average of regulatory quality and rule of law\n"
             "- **Expropriation** \N{EM DASH} officer-confirmed Y/N flag; a Y without a recorded "
             "precedent is not valid and does not cap\n"
-            "- **FX Reserves (mo)** — months of import cover, RESOLVED: Oxford's latest *measured* figure "
+            "- **Missing** \N{EM DASH} the dimension that has no value, which is why there is no composite\n"
+            "- **Needs attention** \N{EM DASH} per indicator, the same two states the filters above offer. "
+            "*Needs review*: a fallback or out-of-date reserves basis, a sovereign on the IMF DSA or an "
+            "out-of-date rating, a currency measured on one limb of two, a floor convertibility score. "
+            "*Needs input*: no figure at all\n"
+            "- **Reserves (mo)** \N{EM DASH} months of import cover, RESOLVED: Oxford's latest *measured* figure "
             f"if no more than {_reserves_gate_text()} old, else the NEWEST fallback within that window (FRED, "
             "calculated from reported reserves and goods imports, World Bank), else the newest out-of-date "
-            "figure, flagged. Projections are never used.\n"
-            "- **Reserves As Of** — which month that figure is from. It varies by country, so a stale "
-            "reading is visible rather than implied. Note Oxford publishes this series quarterly or "
-            "annually depending on the market and repeats the value across months, so consecutive months "
-            "often carry the same number.\n"
-            "- **Reserves status** — \u2713 Oxford (primary) · \u2713 Analyst (an entry newer than any "
-            "source) · \u26a0 Fallback: source (a different basis, review) · \u26a0 Out of date: source "
-            "(last resort, indicative only) · \u270e Input needed (no figure from any source)\n"
+            "figure, flagged. Projections are never used\n"
+            "- **Reserves as of** \N{EM DASH} which month that figure is from. It varies by country, so a stale "
+            "reading is visible rather than implied. Oxford publishes this series quarterly or annually "
+            "depending on the market and repeats the value across months, so consecutive months often carry "
+            "the same number\n"
+            "- **Reserves status** \N{EM DASH} ✓ Oxford (primary) \N{MIDDLE DOT} ✓ Analyst (an entry newer than any "
+            "source) \N{MIDDLE DOT} ⚠ Fallback: source (a different basis, review) \N{MIDDLE DOT} ⚠ Out of date: source "
+            "(last resort, indicative only) \N{MIDDLE DOT} ✎ Input needed (no figure from any source)\n"
             f"- **Currency score** \N{EM DASH} the rounded-down average of the worst "
             f"{DEPRECIATION_WINDOW_MONTHS}-month depreciation score and the cumulative "
             f"{_dep36_months()}-month depreciation score (one alone where the other cannot be "
             f"measured); volatility is shown, not scored\n"
-            ""
+            "- **Indicators held** \N{EM DASH} how many of the collected indicators this market has at all. "
+            "Coverage varies enormously across the register, and that is real information about how much "
+            "any one figure can carry\n"
         )
+
+    # ---- Indicators by source ------------------------------------------
+    #
+    # Replaced the reserves-only comparison on 2026-09-27 [user]: "a table that
+    # specifies the raw number of each indicator ... this table will serve as a
+    # comparison between the sources". The reserves panel was the same idea
+    # built once, for one indicator - every dimension has sources that
+    # disagree, and the sovereign one has three agencies whose disagreement IS
+    # the methodology (the weakest counts), so it is split by agency here.
+    #
+    # Nothing in this table scores anything. It is each publisher's own figure,
+    # so a disagreement is visible rather than resolved out of sight.
+    _by_source_box = st.expander(
+        "Indicators by source — every publisher's own figure, side by side",
+        expanded=False)
+    with _by_source_box:
+        _group_labels = {SOURCE_GROUPS[g]["label"]: g for g in SOURCE_GROUPS}
+        _picked_labels = st.multiselect(
+            "Indicator groups", list(_group_labels),
+            placeholder="All groups",
+            help="Each group's columns are one indicator as each source publishes "
+                 "it. Narrow to one group to read the headings without their group "
+                 "prefix.")
+        _picked = [_group_labels[label] for label in _picked_labels] or list(SOURCE_GROUPS)
+        _cols = columns_for(_picked)
+        _bare_heads = len(_picked) == 1
+
+        def _head(heading):
+            return heading.split(" - ", 1)[1] if _bare_heads and " - " in heading else heading
+
+        # Where the methodology bands a figure, the BAND travels with it -
+        # "3.68 (3)" [user, 2026-09-27]. Three sources publishing 3.68, 4.89 and
+        # 5.32 months look like a spread of numbers; with the band beside each,
+        # the reader sees at once that they would score 3, 4 and 4. Every band
+        # table here is read from the seed, never restated.
+        _banded = {"res_oxford": _reserves_bands(), "res_fred": _reserves_bands(),
+                   "res_wdi": _reserves_bands(), "res_imf": _reserves_bands(),
+                   "res_calc": _reserves_bands(),
+                   "dep3": _bands_for("FX_DEPRECIATION_3M"),
+                   "dep36": _bands_for("FX_DEPRECIATION_36M"),
+                   "wgi_ps": _bands_for("WGI_GOVERNANCE_SCORE"),
+                   "wgi_rq": _bands_for("WGI_GOVERNANCE_SCORE"),
+                   "wgi_rl": _bands_for("WGI_GOVERNANCE_SCORE")}
+
+        def _cell(key, value):
+            if value is None:
+                return None
+            if not isinstance(value, float):
+                return value
+            bands = _banded.get(key)
+            if not bands:
+                return round(value, 2)
+            score = score_from_bands(value, bands)
+            return (f"{value:,.2f} ({score:g})" if score is not None
+                    else f"{value:,.2f}")
+
+        _keep_iso = set(filtered_df["iso_code"])
+        _src_rows = []
+        for _row in _by_source_all():
+            if _row["iso_code"] not in _keep_iso:
+                continue
+            _out = {"Country": _row["name"]}
+            for _key, _heading, _basis in _cols:
+                _out[_head(_heading)] = _cell(_key, _row.get(_key))
+            _src_rows.append(_out)
+        _src_df = pd.DataFrame(_src_rows)
+        # A column of strings and Nones is object dtype, and Streamlit prints the
+        # literal "None" in every empty cell - which reads as a value. Missing must
+        # look missing: text columns blank, numeric columns left as NaN (blank too).
+        for _col in _src_df.columns:
+            _present = _src_df[_col].dropna()
+            if _present.empty:
+                _src_df[_col] = ""
+            elif _present.map(lambda v: isinstance(v, str)).all():
+                _src_df[_col] = _src_df[_col].fillna("")
+            else:
+                _src_df[_col] = pd.to_numeric(_src_df[_col], errors="coerce")
+
+        if _src_df.empty:
+            st.info("No markets match the current filters.")
+        else:
+            _download_table(_src_df, "indicators_by_source", "dl_by_source",
+                            sheet_name="By source",
+                            label="Download this table as Excel")
+            st.dataframe(_src_df, width="stretch", hide_index=True)
+            st.caption(
+                "The same markets as the table above \N{EM DASH} the filters apply to both. Blank means "
+                "the source does not publish that market, not zero. Ratings are as published, so "
+                "Fitch's own scale appears where Fitch rates; the register scores the WEAKEST of the "
+                "three, which is visible here as the disagreement between the columns.")
+            with st.expander("What each column measures"):
+                st.markdown("\n".join(
+                    f"- **{_head(_heading)}** \N{EM DASH} {_basis}" for _, _heading, _basis in _cols))
+
+    # ---- Methodology ----------------------------------------------------
+    #
+    # One indicator at a time [user, 2026-09-27]: "under this table you need to
+    # specify the methodology used for every indicator ... add a filter for the
+    # section". Every number in the text below - band tables, windows, caps -
+    # is rendered from seed data by frontend/methodology.py, so a threshold
+    # edited in db/seed.sql changes the score and this explanation together.
+    st.divider()
+    _methodology_box = st.expander(
+        "Methodology — how each indicator is produced",
+        expanded=False)
+    with _methodology_box:
+
+        def _methodology_context():
+            _param = run_query(
+                "SELECT value FROM methodology_parameters "
+                "WHERE name = 'RATING_CURRENT_MONTHS' LIMIT 1;")
+            _months = (None if _param.empty or pd.isna(_param["value"].iloc[0])
+                       else int(float(_param["value"].iloc[0])))
+            _rating_bands = run_query(
+                """
+                SELECT b.input_value_exact, b.score
+                FROM methodology_indicator_bands b
+                JOIN methodology_indicator_configs c ON c.id = b.indicator_config_id
+                WHERE c.indicator_code = 'SOVEREIGN_RISK';
+                """).to_dict("records")
+            _scale = run_query(
+                "SELECT agency_scale, rating, notch, sp_equivalent FROM "
+                "sovereign_rating_scale;").to_dict("records")
+            _dsa = sorted((b for b in _bands_for("LIC_DSA_RISK")
+                           if b.get("input_value_exact")),
+                          key=lambda b: -float(b["score"]))
+            _tiers = run_query(
+                "SELECT tier_name, max_composite, requires_trend, description "
+                "FROM appetite_tiers WHERE methodology_version = ? ORDER BY sort_order;",
+                (selected_methodology,))
+            _bands = run_query(
+                "SELECT tier_name, lower_bound, upper_bound, qualitative_assessment "
+                "FROM tier_thresholds WHERE methodology_version = ? "
+                "ORDER BY lower_bound DESC;", (selected_methodology,))
+            _band_lines = ["| Band | Composite | Assessment |", "|---|---|---|"]
+            _band_lines += [
+                f"| **{t.tier_name}** | {t.lower_bound:g} to {t.upper_bound:g} | "
+                f"{t.qualitative_assessment or ''} |" for t in _bands.itertuples()]
+            _tier_lines = ["| Tier | Applies when |", "|---|---|"]
+            _tier_lines += [
+                f"| **{t.tier_name}** | composite at or below {t.max_composite:g}"
+                + (f", trend {t.requires_trend}" if t.requires_trend else "")
+                + " |" for t in _tiers.itertuples()]
+            return {
+                "rating_months": (f"{_months} months" if _months
+                                  else "the seeded eligibility window"),
+                "dsa_bands": ", ".join(
+                    f"{b['input_value_exact']} \N{RIGHTWARDS ARROW} {int(b['score'])}"
+                    for b in _dsa) or "the seeded band table",
+                "rating_bands": _rating_band_markdown(_rating_bands, _scale),
+                "reserves_gate": _reserves_gate_text(),
+                "reserves_bands": _band_table_markdown(
+                    _reserves_bands(), "months",
+                    zero_note="no figure from any source \N{EM DASH} analyst entry needed"),
+                "implausible_factor": f"{IMPLAUSIBLE_FACTOR:g}",
+                "dep_window": DEPRECIATION_WINDOW_MONTHS,
+                "dep_lookback": _window_label(_depreciation_config()[1] and
+                                              round(_depreciation_config()[1] * 365 / 12)),
+                "dep36_months": _window_label(
+                    round((_dep36_months() or 0) * 365 / 12)),
+                "dep3_bands": _band_table_markdown(_bands_for("FX_DEPRECIATION_3M"), "%"),
+                "dep36_bands": _band_table_markdown(_bands_for("FX_DEPRECIATION_36M"), "%"),
+                "unit_break_factor": f"{UNIT_BREAK_FACTOR:g}",
+                "vol_years": _window_label(vol_days),
+                "wgi_bands": _band_table_markdown(_bands_for("WGI_GOVERNANCE_SCORE")),
+                "exprop_years": f"{_exp_years_reg} years",
+                "cap": EXPROPRIATION_CAP,
+                "composite_bands": "\n".join(_band_lines),
+                "tier_table": "\n".join(_tier_lines),
+            }
+
+        _meth_pick = st.selectbox(
+            "Indicator", methodology.section_names(), key="meth_indicator",
+            help="One indicator's method at a time - the whole methodology on one "
+                 "screen is a document nobody reads to the end.")
+        st.markdown(methodology.render(_meth_pick, _methodology_context()))
+        st.caption(
+            "Every band table, window and cap above is read from the methodology seed data, so it "
+            "cannot disagree with the score it explains.")
 
 # ----------------- PAGE 1: COUNTRY RISK PROFILE -----------------
 
@@ -1726,8 +2025,21 @@ elif page == "Country Risk Profile":
         _band_tone = ("input" if _n["value"] is None or tier_name == "High risk"
                       else "review" if tier_name == "Moderate" else "ok")
         _missing_names = dict(DIMENSIONS)
-        _t = _or_inputs["trend"]
-        _tier = _or_inputs["appetite_tier"]
+
+        # The trend comes from the COMPOSITE'S OWN HISTORY, by quarter
+        # [user, 2026-09-27], not from a vote of three input markers. The
+        # verdict takes the most recent quarter whose score DIFFERS, so a
+        # market that fell two quarters ago and has held since still reads
+        # Deteriorating rather than Stable.
+        _q = _quarterly_trends().get(selected_country_code) or {}
+        _q_points = _q.get("points") or []
+        _q_shown = " \N{MIDDLE DOT} ".join(
+            f"{label} {value:.1f}" if value is not None else f"{label} \N{EM DASH}"
+            for label, value in _q_points)
+
+        # Two cards only [user]: the appetite tier card is gone and the four
+        # dimensions moved behind one click, so the page opens on the score
+        # and where it is going rather than on seven boxes.
         _score_strip([
             {"title": "Composite risk score",
              "value": f"{_n['value']:.1f} / 5" if _n["value"] is not None else "\N{EM DASH}",
@@ -1740,23 +2052,13 @@ elif page == "Country Risk Profile":
                      + " missing"),
              "tone": _band_tone},
             {"title": "Trend",
-             "value": _t["value"] or "\N{EM DASH}",
-             "sub": (f"named event, {_t['override']['as_of_date']} \N{MIDDLE DOT} computed: "
-                     f"{_t['computed'] or 'not computable'}" if _t["overridden"] else
-                     f"three markers against {_t['compared_with']}" if _t["value"] else
-                     "not computable \N{EM DASH} missing: " + ", ".join(
-                         ("rating", "reserve cover", "currency")[i - 1]
-                         for i in _t["missing_markers"])),
-             "tone": _TREND_TONE.get(_t["value"], "neutral")},
-            {"title": "Appetite tier",
-             "value": _tier or "\N{EM DASH}",
-             "sub": ("from the composite and the trend" if _tier
-                     else "needs a composite"),
-             "tone": ("input" if _tier in ("ExCo pre-approval", "Enhanced monitoring")
-                      else "review" if _tier and _tier.startswith("High risk")
-                      else "ok" if _tier else "neutral")},
+             "value": _q.get("trend") or "\N{EM DASH}",
+             "sub": (_q_shown if _q.get("trend") else
+                     (_q_shown + " \N{MIDDLE DOT} not enough history to compare"
+                      if _q_points else "no score history yet")),
+             "tone": _TREND_TONE.get(_q.get("trend"), "neutral")},
         ])
-        _score_strip(_dimension_cards(_or_inputs))
+
         if _n["value"] is not None and isinstance(_assessment, str) and _assessment:
             st.caption(f"**{tier_name}.** {_assessment}")
         elif _n["value"] is None:
@@ -1765,45 +2067,41 @@ elif page == "Country Risk Profile":
                 "Reference averages four, and an average of fewer would look complete. "
                 + ("Convertibility & transfer is an analyst judgement: enter it in its "
                    "section below." if "K" in _n["missing"] else ""))
-        if _or_inputs["components"]["rating_gap"] == "NO_RATING" and _or_inputs["I"] is not None:
-            st.caption("**Gap recorded (rule 2):** no sovereign rating from any source \N{EM DASH} "
-                       "the sovereign dimension is scored on political stability alone.")
 
-        # The trend in full, and the one place a named event is recorded.
-        with st.expander("Trend \N{EM DASH} the three markers, and a named event", expanded=False):
-            _score_strip([_trend_marker_card(_or_inputs, "rating"),
-                          _trend_marker_card(_or_inputs, "reserves"),
-                          _trend_marker_card(_or_inputs, "currency")])
+        # Everything behind ONE click: the four dimensions and the quarterly
+        # history the trend is read from.
+        with st.expander("Details \N{EM DASH} the four dimensions and how the trend was read",
+                         expanded=False):
+            _score_strip(_dimension_cards(_or_inputs))
+            if _or_inputs["components"]["rating_gap"] == "NO_RATING" and _or_inputs["I"] is not None:
+                st.caption("**Gap recorded (rule 2):** no sovereign rating from any source "
+                           "\N{EM DASH} the sovereign dimension is scored on political "
+                           "stability alone.")
+            # Built from THIS market's own history, so it describes what
+            # happened here rather than what usually happens.
+            _scored_points = [pt for pt in _q_points if pt[1] is not None]
+            if _q.get("trend") and _q.get("compared_with"):
+                if _q["trend"] == "Stable":
+                    st.caption(
+                        f"**Stable** \N{EM DASH} the composite has read {_q['to']:.1f} in every "
+                        f"quarter back to **{_q['compared_with']}**.")
+                else:
+                    _stepped = (len(_scored_points) > 2
+                                and _scored_points[-2][1] == _q["to"])
+                    st.caption(
+                        f"**{_q['trend']}** \N{EM DASH} the composite moved from {_q['from']:.1f} "
+                        f"to {_q['to']:.1f} against **{_q['compared_with']}**, the most recent "
+                        f"quarter whose score differs"
+                        + (", stepping back over the quarters in between that did not move"
+                           if _stepped else "")
+                        + ".")
+            elif _scored_points:
+                st.caption(
+                    f"No trend yet \N{EM DASH} the register holds {len(_scored_points)} scored "
+                    f"quarter(s) for this market, and a trend needs two that can be compared.")
             st.caption(
-                f"An overlay comparing each marker with {_t['compared_with']}: it never moves the composite, and its only mechanical "
-                "effect is to move a High risk market into Enhanced monitoring. **Improving** "
-                "with at least two markers improving and none deteriorating, **Deteriorating** "
-                "the other way round, **Stable** otherwise \N{EM DASH} markers pointing both ways "
-                "give Stable. Each marker also sits in its own section.")
-            if _t["overridden"]:
-                st.warning(f"**Overridden by a named event** ({_t['override']['as_of_date']}): "
-                           f"{_t['override']['event']} \N{EM DASH} the computed trend is "
-                           f"{_t['computed'] or 'not computable'}. Undo it from the Change Log.")
-            with st.form(f"trend_override_form_{selected_country_code}"):
-                st.markdown("**Record a named event that overrides the trend**")
-                _ov_cols = st.columns([1, 1])
-                _ov_value = _ov_cols[0].selectbox(
-                    "Trend", ["Improving", "Stable", "Deteriorating"], index=None,
-                    placeholder="Choose\N{HORIZONTAL ELLIPSIS}")
-                _ov_date = _ov_cols[1].date_input("Event date", datetime.date.today())
-                _ov_event = st.text_input(
-                    "Event", placeholder="e.g. coup, new exchange control, sanctions lifted - with source")
-                if st.form_submit_button("Save override"):
-                    if not _ov_value or not _ov_event.strip():
-                        st.error("Choose the trend and describe the event.")
-                    else:
-                        run_command(
-                            "INSERT INTO analyst_assessments (country_code, indicator_code, "
-                            "as_of_date, value, justification, analyst_id) VALUES (?, ?, ?, ?, ?, ?);",
-                            (selected_country_code, "TREND_OVERRIDE", _ov_date.isoformat(),
-                             _ov_value, _ov_event.strip(), ANALYST_ID))
-                        st.success("Saved.")
-                        st.rerun()
+                "The full history \N{EM DASH} quarter closes and every recalculation between "
+                "them \N{EM DASH} is in **Historical Risk Trend** at the foot of this page.")
 
     # An ACTIVE flag keeps its loud banner: it is the one thing on the
     # profile that should grab attention first.
@@ -2978,8 +3276,9 @@ elif page == "Country Risk Profile":
     with tab_cur:
         _edit_button("FX_CONVERTIBILITY_RISK", "FX convertibility / volatility")
         from backend.scoring.fx_volatility import (
-            annualised_volatility, choose_series, infer_frequency,
-            observations_per_year, score_volatility, window_for_period)
+            PEG_RANGE_PCT, annualised_volatility, choose_series, infer_frequency,
+            looks_pegged, observations_per_year, score_volatility,
+            total_range_pct, window_for_period)
 
         fx_rates_df = run_query(
             """
@@ -3022,11 +3321,11 @@ elif page == "Country Risk Profile":
         # one back up (Angola read 2.5% spliced, 2.1% on Frankfurter alone).
         # Priority still chooses WHICH source; it applies to the whole series.
         _by_source = {}
-        for _src in ("FRANKFURTER", "IMF_ER"):
+        for _src in FX_SOURCE_PRIORITY:
             _frame = fx_measured_df[fx_measured_df["source_code"] == _src]
             if not _frame.empty:
                 _by_source[_src] = list(zip(_frame["as_of_date"], _frame["value"]))
-        vol_source, rates = choose_series(_by_source, ["FRANKFURTER", "IMF_ER"])
+        vol_source, rates = choose_series(_by_source, FX_SOURCE_PRIORITY)
         vol_freq = infer_frequency(rates) if rates else None
         volatility = (annualised_volatility(
             rates, window=window_for_period(rates, lookback_days),
@@ -3060,7 +3359,7 @@ elif page == "Country Risk Profile":
 
         # Per-source figures over the SCORED window, each on its own series.
         per_source = {}
-        for src in ("FRANKFURTER", "IMF_ER"):
+        for src in FX_SOURCE_PRIORITY:
             frame = fx_measured_df[fx_measured_df["source_code"] == src]
             if frame.empty:
                 continue
@@ -3204,6 +3503,26 @@ elif page == "Country Risk Profile":
         # ---- 2. Exchange rate beside the per-source figures ---------------
         labels = {"FRANKFURTER": "Frankfurter \N{EM DASH} daily (primary)",
                   "IMF_ER": "IMF \N{EM DASH} monthly (fallback)"}
+
+        # A PEG is a different object from a float, and the page has to say so
+        # [user, 2026-09-27: Djibouti and Eritrea "the IMF source is a straight
+        # line and Frankfurter is very volatile ... is there a mistake in the
+        # extraction?"]. There is not. Frankfurter serves a USD pair by dividing
+        # two euro legs - verified live, EUR/DJF 206.62 / EUR/USD 1.1635 =
+        # 177.586, served as USD/DJF 177.59 - and the legs are not snapped at
+        # the same instant, so the quotient carries a wobble the parity does
+        # not. Annualised it reads as several percent of risk on a rate that
+        # did not move, and on an auto-scaled axis it fills the whole plot.
+        _series_by_source = {
+            src: [(row.as_of_date, float(row.value))
+                  for row in frame.itertuples() if row.value is not None]
+            for src, frame in (fx_measured_df.groupby("source_code")
+                               if not fx_measured_df.empty else [])}
+        _spreads = {src: total_range_pct(points)
+                    for src, points in _series_by_source.items()}
+        _pegged = bool(_series_by_source) and all(
+            looks_pegged(points) for points in _series_by_source.values())
+
         c_chart, c_side = st.columns([3, 2])
         with c_chart:
             if len(fx_rates_df) > 1:
@@ -3228,6 +3547,14 @@ elif page == "Country Risk Profile":
                     legend=LEGEND_BELOW,
                     margin=CHART_MARGIN,
                 )
+                if _pegged:
+                    # Widen the axis to the peg tolerance so a parity reads as
+                    # the flat line it is. Auto-scale is right for a currency
+                    # that moves and actively misleading for one that does not.
+                    _mid = (sum(v for pts in _series_by_source.values() for _, v in pts)
+                            / sum(len(pts) for pts in _series_by_source.values()))
+                    _pad = _mid * PEG_RANGE_PCT / 100
+                    fig_fx.update_yaxes(range=[_mid - _pad, _mid + _pad])
                 st.plotly_chart(fig_fx, width="stretch")
             else:
                 st.caption("No exchange-rate series for this market.")
@@ -3253,6 +3580,40 @@ elif page == "Country Risk Profile":
             if len(per_source) == 1 and next(iter(per_source)) != "FRANKFURTER":
                 st.caption("Only one source carries this currency, so there is "
                            "nothing to cross-check against here.")
+            if _pegged:
+                # Everything in this note is measured from the series on screen:
+                # which source is flat, how wide the other one's band is, and
+                # around what level. Nothing about it is typed.
+                _flat = [src for src, spread in _spreads.items()
+                         if spread is not None and spread < 0.05]
+                _widest = max(((src, spread) for src, spread in _spreads.items()
+                               if spread is not None), key=lambda p: p[1],
+                              default=(None, None))
+                _levels = [value for points in _series_by_source.values()
+                           for _, value in points]
+                # "Did not move", not "is pegged": a flat series is an
+                # observation, while an exchange-rate regime is a claim about
+                # policy - Somalia's quote is flat because the economy is
+                # dollarised, not because anyone announced a parity.
+                _note = ["**This rate did not move over the window \N{EM DASH} the "
+                         "volatility above is arithmetic, not movement.**"]
+                if _flat:
+                    _note.append(
+                        "The "
+                        + " and ".join(labels.get(src, src).split(" \N{EM DASH} ")[0]
+                                       for src in _flat)
+                        + " series is the official rate and does not change across "
+                          "the window.")
+                if _widest[0] and _widest[1] and _widest[1] >= 0.05:
+                    _note.append(
+                        f"{labels.get(_widest[0], _widest[0]).split(' ')[0]} spans "
+                        f"{_widest[1]:.1f}% end to end around "
+                        f"{sum(_levels) / len(_levels):,.2f} per USD. It quotes this "
+                        "currency as a euro cross \N{EM DASH} the USD pair is one euro "
+                        "leg divided by another \N{EM DASH} and the two legs are not "
+                        "quoted at the same moment, so the quotient moves where the "
+                        "parity does not.")
+                st.warning(" ".join(_note))
 
         # ---- 3. Are the two figures comparable? (visible) -----------------
         if len(per_source) > 1:
@@ -3331,10 +3692,10 @@ elif page == "Country Risk Profile":
                     f"The **{gap_pp:.1f} pp** difference between them is therefore "
                     f"**probably the period, not a disagreement between the "
                     f"sources**.\n\n"
-                    f"**Frankfurter is the primary source for this indicator** and "
-                    f"is what the headline above uses; the IMF is carried as a "
-                    f"fallback and a cross-check, never as a competing "
-                    f"answer.{score_sentence}"
+                    f"**{labels.get(FX_SOURCE_PRIORITY[0], FX_SOURCE_PRIORITY[0]).split(' ')[0]} "
+                    f"is the primary source for this indicator** and is what the "
+                    f"headline above uses; the other is carried as a fallback and a "
+                    f"cross-check, never as a competing answer.{score_sentence}"
                 )
                 # The overlap evidence, one click away: the verdict above is
                 # what decides how the figures are read; this is its proof.
@@ -3876,163 +4237,287 @@ elif page == "Country Risk Profile":
     # entry registration is required. Starts empty for every market
     # [decision 2026-09-17]; the old workbook transfer score is not carried in.
     with tab_rep:
-        _rubric = run_query(
-            "SELECT level, descriptor FROM judgement_rubrics "
-            "WHERE rubric_code = 'CONVERTIBILITY_TRANSFER' ORDER BY level DESC;")
-        _rubric_text = ({int(r.level): r.descriptor for r in _rubric.itertuples()}
-                        if not _rubric.empty else {})
+        # The whole repatriation methodology, on the market it scores
+        # [user, 2026-09-27]. Dimension K has been the assessment's Risk Score
+        # since 2026-09-17, but only the score was imported: the three question
+        # scores, what each was decided on and the sources behind them stayed in
+        # a workbook nobody opens beside the register. An analyst asked to
+        # revise a score could not see what she was revising.
+        #
+        # Four things, in the order the work happens: what the score is, what it
+        # rests on, a prompt to go and check it, and the form to revise it.
+        _conn = get_db_connection()
+        try:
+            _assessment = repatriation_assessment(_conn, selected_country_code)
+            _questions = repatriation_questions(_conn, selected_country_code)
+            _sources = repatriation_sources(_conn, selected_country_code)
+        finally:
+            _conn.close()
 
-        # v_latest_analyst_assessments keeps the latest entry PER AS-OF DATE;
-        # the current judgement is the newest date for each indicator - the
-        # register's rule that the most recent as-of date wins.
-        _k_df = run_query(
+        _raw_bands = _bands_for("REPATRIATION_RAW_TOTAL")
+
+        # A later analyst entry supersedes the workbook, on as-of date like
+        # every other value in the register.
+        _q_entries = run_query(
             """
             SELECT indicator_code, value, as_of_date, justification
             FROM v_latest_analyst_assessments
             WHERE country_code = ?
-              AND indicator_code IN ('CONVERTIBILITY_JUDGEMENT', 'TRANSFER_JUDGEMENT',
-                                     'ENTRY_REGISTRATION')
+              AND indicator_code IN ('REPATRIATION_Q1', 'REPATRIATION_Q2',
+                                     'REPATRIATION_Q3')
             ORDER BY as_of_date DESC;
             """,
             (selected_country_code,))
-        _k = {}
-        for _row in _k_df.itertuples():
-            _k.setdefault(_row.indicator_code, _row)
-        _conv = _k.get("CONVERTIBILITY_JUDGEMENT")
-        _trans = _k.get("TRANSFER_JUDGEMENT")
-        _reg = _k.get("ENTRY_REGISTRATION")
-        _reg_required = (str(_reg.value).strip() == "1") if _reg is not None else None
-        k = k_score(_conv.value if _conv is not None else None,
-                    _trans.value if _trans is not None else None,
-                    entry_registration_required=_reg_required)
+        _entered = {}
+        for _row in _q_entries.itertuples():
+            _entered.setdefault(_row.indicator_code, _row)
+        _entered_date = max((r.as_of_date for r in _entered.values()), default=None)
+        _from_analyst = bool(_entered) and (
+            _assessment is None or str(_entered_date) >= str(_assessment["as_of_date"]))
 
-        def _level_card(title, row):
-            level = rubric_level(row.value) if row is not None else None
-            if level is None:
-                return {"title": title, "value": "\N{EM DASH}",
-                        "sub": "not assessed", "tone": "neutral"}
-            words = _rubric_text.get(level, "")
-            first = words.split(". ")[0] if words else ""
-            return {"title": title, "value": f"{level} / 5",
-                    "sub": f"{first} \N{MIDDLE DOT} as of {row.as_of_date}",
-                    "tone": "neutral"}
+        def _current_answer(key):
+            """This market's current Q1/Q2/Q3: the analyst's if newer, else the
+            workbook's."""
+            if _from_analyst:
+                row = _entered.get(f"REPATRIATION_{key.upper()}")
+                if row is not None:
+                    return row.value
+            return (_assessment or {}).get(key)
+
+        _current = {key: _current_answer(key) for key, _label, _ask in REPATRIATION_QUESTIONS}
+        _result = repatriation_assess(_current["q1"], _current["q2"], _current["q3"],
+                                      _raw_bands)
 
         # ---- 1. SCORE FIRST ----------------------------------------------
-        _capped = (k is not None and _reg_required
-                   and min(rubric_level(_conv.value), rubric_level(_trans.value)) > k)
-        # The score the composite uses: the repatriation risk assessment's,
-        # unless a rubric judgement is dated later [decision 2026-09-17].
         _k_used = _dimension_cards(_or_inputs)[2] if _or_inputs is not None else None
-        _score_strip([_k_used])
-        _rep = (_or_inputs or {}).get("components", {}).get("repatriation")
-        if _rep:
-            if _or_inputs["components"]["k_source"] == "REPATRIATION_SHEET":
-                st.caption(f"**Scored from the repatriation risk assessment** "
-                           f"({_rep['as_of_date']}): {_rep['justification']}")
-            else:
-                st.caption(f"The repatriation risk assessment scored {_rep['score']} on "
-                           f"{_rep['as_of_date']}; the rubric judgement below is dated later "
-                           f"and replaces it.")
-            if _rep["floor"] and _or_inputs["components"]["k_source"] == "REPATRIATION_SHEET":
-                st.warning("**Floor, not a finding.** Practical accessibility (Q2) could not be "
-                           "confirmed from reliable sources, so this score is the best case "
-                           "consistent with the evidence. Thin evidence is not low risk.")
-        st.markdown("**Rubric judgement** \N{EM DASH} replaces the assessment's score when dated later")
-        _score_strip([
-            {"title": "Rubric score",
-             "value": f"{k} / 5" if k is not None else "\N{EM DASH}",
-             "sub": ((f"weaker of the two judgements"
-                      + (f", capped at {ENTRY_REGISTRATION_CAP}: entry registration required"
-                         if _capped else ""))
-                     if k is not None else "no rubric judgement recorded"),
-             "tone": "neutral"},
-        ])
-        # The score sits alone; the evidence for it follows.
-        _score_strip([
-            _level_card("Convertibility", _conv),
-            _level_card("Transfer", _trans),
-            {"title": "Entry registration",
-             "value": ("Required" if _reg_required else "Not required")
-                      if _reg_required is not None else "\N{EM DASH}",
-             "sub": (f"K capped at {ENTRY_REGISTRATION_CAP}" if _reg_required
-                     else "no cap" if _reg_required is False else "not recorded"),
-             "tone": "neutral"},
-        ])
-        _evidence = next((r.justification for r in (_conv, _trans, _reg)
-                          if r is not None and r.justification), None)
-        if _evidence:
-            st.caption(f"**Evidence:** {_evidence}")
+        _assessment_card = {
+            "title": "Repatriation assessment",
+            "value": (f"{_result['score']:.0f} / 5" if _result["score"] is not None
+                      else "\N{EM DASH}"),
+            "sub": ((f"raw total {_result['total']:g} of 6"
+                     + (" \N{MIDDLE DOT} FLOOR, a question is unanswered"
+                        if _result["floor"] else "")
+                     + " \N{MIDDLE DOT} "
+                     + ("analyst entry, " + str(_entered_date) if _from_analyst
+                        else f"workbook, {(_assessment or {}).get('as_of_date', '')}"))
+                    if _assessment or _from_analyst else "not assessed"),
+            "tone": "input" if _result["floor"] else "neutral"}
+        _score_strip([c for c in (_k_used, _assessment_card) if c])
 
-        # ---- 2. Entry, on the written rubric -----------------------------
-        _levels = sorted(_rubric_text, reverse=True)
-        with st.form(f"convertibility_transfer_form_{selected_country_code}"):
-            st.markdown("**Record the judgement**")
-            conv_level = st.radio(
-                "Ability to convert local currency into hard currency",
-                _levels, index=None,
-                format_func=lambda lv: f"{lv} \N{EM DASH} {_rubric_text.get(lv, '')}",
-                key=f"k_conv_{selected_country_code}")
-            trans_level = st.radio(
-                "Ability to transfer the proceeds out",
-                _levels, index=None,
-                format_func=lambda lv: f"{lv} \N{EM DASH} {_rubric_text.get(lv, '')}",
-                key=f"k_trans_{selected_country_code}")
-            reg_required = st.checkbox(
-                "The investment must be registered with the central bank at entry as a "
-                "precondition of repatriation", key=f"k_reg_{selected_country_code}")
-            k_date = st.date_input("As-of date", datetime.date.today(), key=f"k_date_{selected_country_code}")
-            k_evidence = st.text_area(
-                "Evidence (required)",
-                placeholder="IMF Article IV exchange arrangements section, and/or the Group's "
-                            "remittance record - what was converted or transferred, when, "
-                            "and how long it took.",
-                key=f"k_evidence_{selected_country_code}")
-            if st.form_submit_button("Save judgement"):
-                if conv_level is None or trans_level is None:
-                    st.error("Choose a level for both convertibility and transfer - K is "
-                             "the weaker of the two and cannot be read from one.")
-                elif not k_evidence.strip():
-                    st.error("Evidence is required - it is what makes the judgement "
-                             "auditable.")
-                else:
-                    _insert = """
-                        INSERT INTO analyst_assessments
-                          (country_code, indicator_code, as_of_date, value,
-                           justification, analyst_id)
-                        VALUES (?, ?, ?, ?, ?, ?);
-                    """
-                    run_commands([
-                        (_insert, (selected_country_code, "CONVERTIBILITY_JUDGEMENT", k_date,
-                                   str(conv_level), k_evidence.strip(), ANALYST_ID)),
-                        (_insert, (selected_country_code, "TRANSFER_JUDGEMENT", k_date,
-                                   str(trans_level), k_evidence.strip(), ANALYST_ID)),
-                        (_insert, (selected_country_code, "ENTRY_REGISTRATION", k_date,
-                                   "1" if reg_required else "0", k_evidence.strip(),
-                                   ANALYST_ID)),
-                    ])
-                    _saved_k = k_score(conv_level, trans_level,
-                                       entry_registration_required=reg_required)
-                    st.success(f"Saved: K = {_saved_k} as of {k_date}.")
-                    st.rerun()
+        if _assessment is None and not _from_analyst:
+            st.info(
+                "No repatriation assessment is held for this market. The workbook is "
+                "imported by `python -m backend.imports.repatriation_detail`; until then "
+                "the three questions can be answered directly below.")
+        if _result["floor"]:
+            st.warning(
+                "**Floor, not a finding.** A question could not be answered from reliable "
+                "sources, so the raw total is the lowest it could be and the score the best "
+                "case consistent with the evidence. Thin evidence is not low risk.")
 
-        # ---- 3. The rubric, folded ----------------------------------------
-        with st.expander("About this score", expanded=False):
-            if _rubric_text:
-                st.markdown(
-                    "**The rubric** \N{EM DASH} Operating Reference v1.0, used for both "
-                    "judgements\n\n| Level | Position |\n|---|---|\n"
-                    + "\n".join(f"| **{lv}** | {_rubric_text[lv]} |" for lv in _levels))
+        # ---- 2. WHAT THE SCORE RESTS ON ----------------------------------
+        _answers_df = pd.DataFrame([
+            {"Question": label,
+             "Score": ("n/c" if repatriation_parse(_current[key]) is None
+                       else f"{repatriation_parse(_current[key])}"),
+             "What it means": REPATRIATION_ANSWERS[key].get(
+                 repatriation_parse(_current[key]), "not confirmed"),
+             "Assessment": next(
+                 (str(q["assessment"]) for q in _questions
+                  if q["question"].lower().startswith(key)
+                  or key.upper() in str(q["question"]).upper()), ""),
+             "Scope": next(
+                 (q["scope"] for q in _questions
+                  if q["question"].lower().startswith(key)
+                  or key.upper() in str(q["question"]).upper()), "")}
+            for key, label, ask in REPATRIATION_QUESTIONS])
+        # Scope earns its column only where a judgement was written for
+        # something other than this market - otherwise it repeats the country
+        # name three times and pushes the assessment off the screen.
+        if set(_answers_df["Scope"]) <= {_country_name, ""}:
+            _answers_df = _answers_df.drop(columns=["Scope"])
+        st.markdown("**The three questions**")
+        _download_table(_answers_df, f"repatriation_{selected_country_code}",
+                        f"dl_repat_q_{selected_country_code}",
+                        sheet_name="Assessment",
+                        label="Download this assessment as Excel")
+        st.dataframe(_answers_df, width="stretch", hide_index=True,
+                     column_config={
+                         "Assessment": st.column_config.TextColumn(width="large"),
+                         "What it means": st.column_config.TextColumn(width="medium")})
+        st.caption(
+            "Lower is better on all three: the assessment counts concerns rather than "
+            "measuring a strength. "
+            + " · ".join(f"**{label}** {ask}"
+                                     for _k, label, ask in REPATRIATION_QUESTIONS))
+
+        # Rows the market shares with its bloc or its neighbours, where the
+        # assessment wrote one judgement covering several markets.
+        _shared = [q for q in _questions if q["is_bloc"]]
+        if _shared:
+            with st.expander(f"Inherited assessment rows ({len(_shared)})", expanded=False):
+                st.dataframe(pd.DataFrame([
+                    {"Scope": q["scope"], "Question": q["question"],
+                     "Score": q["score"], "Assessment": q["assessment"]}
+                    for q in _shared]), width="stretch", hide_index=True)
+                st.caption(
+                    "The assessment is bloc-aware: a member of a currency union inherits "
+                    "its bloc's baseline unless its own row says otherwise, and some "
+                    "judgements were written once for several markets at a time.")
+
+        if _assessment:
+            _facts = [("Bloc", _assessment["bloc"]),
+                      ("Risk label", _assessment["risk_label"]),
+                      ("Direction", _assessment["trend"]),
+                      ("Evidence vintage", _assessment["evidence_vintage"]),
+                      ("IMF Article IV report", _assessment["imf_report"]),
+                      ("IMF exchange-system finding", _assessment["imf_finding"]),
+                      ("Override bar (Article VIII restriction)", _assessment["override_bar"]),
+                      ("Override applied", _assessment["override_applied"]),
+                      ("Bloc deviation", _assessment["bloc_deviation"]),
+                      ("Sector concentration", _assessment["sector_flag"]),
+                      ("Revision 2 change", _assessment["revision_change"])]
+            _facts = [(k, v) for k, v in _facts if v]
+            with st.expander("What the assessment records about this market", expanded=False):
+                st.markdown("\n".join(f"- **{k}** \N{EM DASH} {v}" for k, v in _facts))
+                if _assessment["basis"]:
+                    st.markdown(f"**Basis (verbatim):** {_assessment['basis']}")
+
+        # ---- 3. SOURCES, AND THE PROMPT TO RE-CHECK THEM -----------------
+        if _sources:
+            _src_df = pd.DataFrame([
+                {"What it supports": s["supports"], "Source": s["source"],
+                 "Date": s["source_date"], "URL": s["url"],
+                 "Scope": s["scope"]} for s in _sources])
+            with st.expander(f"Sources behind this assessment ({len(_sources)})",
+                             expanded=False):
+                _download_table(_src_df, f"repatriation_sources_{selected_country_code}",
+                                f"dl_repat_src_{selected_country_code}",
+                                sheet_name="Sources")
+                st.dataframe(_src_df, width="stretch", hide_index=True,
+                             column_config={"URL": st.column_config.LinkColumn()})
+
+        with st.expander("Check this market for changes \N{EM DASH} prompt to copy",
+                         expanded=False):
             st.markdown(
-                f"**K is the weaker of the two judgements** \N{EM DASH} the ability to convert "
-                f"local currency into hard currency, and the ability to transfer the proceeds "
-                f"out. **Where entry registration with the central bank is a precondition of "
-                f"repatriation, K cannot exceed {ENTRY_REGISTRATION_CAP}**, and the requirement "
-                f"is recorded so deal teams act at entry.\n\n"
-                f"**Evidence** comes from the exchange arrangements section of the country's "
-                f"most recent IMF Article IV staff report, plus the Group's own record of "
-                f"remittances actually made. There is no free machine-readable source, which "
-                f"is why this is a judgement. Every entry is on the Change Log and can be "
-                f"undone there.")
+                "Paste this into a new conversation with your AI research assistant, together "
+                "with the assessment "
+                "table above (the Excel download). It names **only the sources this "
+                "market's own assessment cites**, so the answer comes back on the same "
+                "evidence base rather than a new one.")
+            st.code(_repatriation_prompt_text(_country_name, _assessment, _current,
+                                              _result, _sources), language=None)
+
+        # ---- 4. REVISE IT -------------------------------------------------
+        st.markdown("**Revise the assessment**")
+        _edit_key = f"repat_edit_{selected_country_code}"
+        if st.session_state.get(_edit_key):
+            with st.form(f"repat_form_{selected_country_code}"):
+                st.caption(
+                    "Opens on what the register holds now, so an amendment is an "
+                    "amendment. The score follows from the answers through the "
+                    "assessment's own band table - it is never typed.")
+                _new = {}
+                for key, label, ask in REPATRIATION_QUESTIONS:
+                    _now = repatriation_parse(_current[key])
+                    _choices = [None, 0, 1, 2]
+                    _new[key] = st.radio(
+                        label, _choices,
+                        index=_choices.index(_now) if _now in _choices else 0,
+                        format_func=lambda v, _k=key: (
+                            "n/c \N{EM DASH} not confirmed from reliable sources"
+                            if v is None else REPATRIATION_ANSWERS[_k][v]),
+                        key=f"repat_{key}_{selected_country_code}",
+                        help=ask)
+                _preview = repatriation_assess(_new["q1"], _new["q2"], _new["q3"],
+                                               _raw_bands)
+                st.markdown(
+                    f"Raw total **{_preview['total']:g}** \N{RIGHTWARDS ARROW} score "
+                    f"**{_preview['score']:.0f} / 5**"
+                    + (" (floor \N{EM DASH} a question is unanswered)"
+                       if _preview["floor"] else ""))
+                _repat_date = st.date_input("As-of date", datetime.date.today(),
+                                            key=f"repat_date_{selected_country_code}")
+                _repat_why = st.text_area(
+                    "What changed, and on what evidence (required)",
+                    value=str((_assessment or {}).get("basis") or ""),
+                    height=140,
+                    key=f"repat_why_{selected_country_code}",
+                    help="Opens on the current basis so it can be amended rather than "
+                         "retyped. Name the source and its date.")
+                _c1, _c2 = st.columns([1, 1])
+                _save = _c1.form_submit_button("Save revision", type="primary")
+                _cancel = _c2.form_submit_button("Cancel")
+                if _cancel:
+                    st.session_state[_edit_key] = False
+                    st.rerun()
+                if _save:
+                    if not _repat_why.strip():
+                        st.error("The evidence is what makes the revision auditable.")
+                    else:
+                        _insert = ("INSERT INTO analyst_assessments (country_code, "
+                                   "indicator_code, as_of_date, value, justification, "
+                                   "analyst_id) VALUES (?, ?, ?, ?, ?, ?);")
+                        _day = _repat_date.isoformat()
+                        _why = _repat_why.strip()
+                        _statements = [
+                            (_insert, (selected_country_code, f"REPATRIATION_{key.upper()}",
+                                       _day,
+                                       "n/c" if _new[key] is None else str(_new[key]),
+                                       _why, ANALYST_ID))
+                            for key, _l, _a in REPATRIATION_QUESTIONS]
+                        # The score the composite reads, derived from the answers
+                        # through the seeded band table - never entered.
+                        _statements.append(
+                            (_insert, (selected_country_code, "REPATRIATION_RISK_SCORE",
+                                       _day, f"{_preview['score']:.0f}",
+                                       (f"Q1 {_new['q1']}, Q2 {_new['q2']}, Q3 {_new['q3']}; "
+                                        f"raw total {_preview['total']:g} -> score "
+                                        f"{_preview['score']:.0f}. {_why}"), ANALYST_ID)))
+                        run_commands(_statements)
+                        st.session_state[_edit_key] = False
+                        st.toast(f"Saved: convertibility & transfer = "
+                                 f"{_preview['score']:.0f} as of {_day}.")
+                        st.rerun()
+        else:
+            if st.button("\N{PENCIL} Edit", key=f"repat_edit_btn_{selected_country_code}"):
+                st.session_state[_edit_key] = True
+                st.rerun()
+            st.caption(
+                "Edit opens the form on the current answers and the current basis. Every "
+                "revision is an entry on the Change Log and can be undone there.")
+
+        # The rubric entry that used to sit here is gone [user, 2026-09-28]:
+        # dimension K is the repatriation assessment's score, and a second form
+        # offering a different instrument invited two answers to one question.
+        # CONVERTIBILITY_JUDGEMENT / TRANSFER_JUDGEMENT rows already recorded
+        # stay in the database and on the Change Log; nothing was deleted.
+        with st.expander("How this score is produced", expanded=False):
+            # The band table is rendered from the seed, so this explanation
+            # cannot disagree with the conversion the form just performed.
+            _raw_rows = seeded_band_rows(_raw_bands, "")
+            _band_table = ""
+            if _raw_rows:
+                _band_table = ("| Raw total | Score |\n|---|---|\n"
+                               + "\n".join(f"| {text} | **{score}** |"
+                                           for score, text in _raw_rows))
+            st.markdown(
+                "**Three questions, one score.** Each is answered 0, 1 or 2 where **lower "
+                "is better** \N{EM DASH} the assessment counts concerns rather than "
+                "measuring a strength \N{EM DASH} and the total converts through the "
+                "assessment's own band table.\n\n"
+                + _band_table)
+            st.markdown("\n\n".join(
+                f"**{label}** \N{EM DASH} {ask}"
+                for _k, label, ask in REPATRIATION_QUESTIONS))
+            st.markdown(
+                "**\"n/c\" is not a zero.** Where practice cannot be confirmed the question "
+                "is left unanswered, the total is a floor, and the score is the best case "
+                "consistent with the evidence.\n\n"
+                "**Evidence** is the exchange-arrangements section of the market's most "
+                "recent IMF Article IV staff report, its own monetary authority, and "
+                "corroborating sources \N{EM DASH} all listed above with their dates. Every "
+                "revision is an entry on the Change Log and can be undone there.")
 
     # ---- Edit any indicator ----------------------------------------------
     #
@@ -4057,42 +4542,408 @@ elif page == "Country Risk Profile":
     # belong inside a section, and it only means anything where a composite
     # exists at all.
     if has_composite:
-            with st.expander("📈 Historical Risk Trend", expanded=False):
-                history_df = run_query(
+            with st.expander("\N{CHART WITH UPWARDS TREND} Historical Risk Trend",
+                             expanded=False):
+                # ONE history, not two [user, 2026-09-28]. This chart used to
+                # plot only the dates the engine happened to store a composite
+                # on - two points, a day apart - while the quarterly history sat
+                # in a second chart under the header. They are the same series
+                # seen twice, so they are one chart now:
+                #
+                #   * every QUARTER the register holds, closed quarters
+                #     recomputed from the data as it stood at their end, and
+                #   * every RECALCULATION in between, at the date it was run.
+                #
+                # The quarter closes are marked, because those are the points
+                # the trend is read from - the last calculation inside a quarter
+                # is the one that becomes its history.
+                _conn = get_db_connection()
+                try:
+                    _quarter_rows = _rows_for_history(_conn, selected_methodology,
+                                                      selected_country_code)
+                finally:
+                    _conn.close()
+                _runs_df = run_query(
                     """
-                    SELECT as_of_date, overall_score 
+                    SELECT as_of_date, overall_score
                     FROM composite_scores
                     WHERE country_code = ? AND methodology_version = ?
                     ORDER BY as_of_date ASC;
                     """,
-                    (selected_country_code, selected_methodology)
-                )
+                    (selected_country_code, selected_methodology))
 
-                if not history_df.empty:
+                _points = {}
+                for _row in _quarter_rows:
+                    if _row["composite"] is not None:
+                        _points[_row["quarter_end"]] = {
+                            "value": _row["composite"], "label": _row["quarter"],
+                            "quarter_close": True}
+                for _row in _runs_df.itertuples():
+                    if _row.overall_score is None:
+                        continue
+                    _points.setdefault(str(_row.as_of_date),
+                                       {"value": _row.overall_score, "label": None,
+                                        "quarter_close": False})
+                _series = sorted(_points.items())
+
+                if _series:
+                    _x = pd.to_datetime([d for d, _ in _series])
+                    _y = [p["value"] for _, p in _series]
+                    _closes = [(d, p) for d, p in _series if p["quarter_close"]]
                     fig_trend = go.Figure()
                     fig_trend.add_trace(go.Scatter(
-                        # SQLite returns as_of_date as an ISO string; without this
-                        # plotly would treat the axis as categorical labels rather
-                        # than dates, spacing unevenly-dated scores evenly.
-                        x=pd.to_datetime(history_df["as_of_date"]),
-                        y=history_df["overall_score"],
-                        mode='lines+markers',
-                        name='Composite Score',
-                        line=dict(color='#5858cf', width=3),
-                        marker=dict(size=8)
-                    ))
+                        x=_x, y=_y, mode="lines+markers", name="Composite",
+                        line=dict(color="#5858cf", width=3), marker=dict(size=7),
+                        hovertemplate="%{x|%d %b %Y}: %{y:.1f}<extra></extra>"))
+                    if _closes:
+                        fig_trend.add_trace(go.Scatter(
+                            x=pd.to_datetime([d for d, _ in _closes]),
+                            y=[p["value"] for _, p in _closes],
+                            mode="markers+text", name="Quarter close",
+                            text=[p["label"] for _, p in _closes],
+                            textposition="top center",
+                            marker=dict(size=13, symbol="diamond",
+                                        color="rgba(0,0,0,0)",
+                                        line=dict(color="#5858cf", width=2)),
+                            hovertemplate="%{text}: %{y:.1f}<extra></extra>"))
                     fig_trend.update_layout(
-                        title="Risk Level Profile over Time",
-                        xaxis_title="As-Of Date",
-                        yaxis_title="Overall Score",
-                        yaxis=dict(range=[1, 5]),
-                        template=PLOTLY_TEMPLATE
-                    )
+                        title="Risk level over time",
+                        xaxis_title=None, yaxis_title="Composite (1\N{EN DASH}5)",
+                        yaxis=dict(range=[0.8, 5.4]),
+                        template=PLOTLY_TEMPLATE, height=CHART_HEIGHT,
+                        legend=LEGEND_BELOW, margin=CHART_MARGIN)
                     st.plotly_chart(fig_trend, width="stretch")
+                    st.caption(
+                        f"{len(_closes)} quarter close(s) and {len(_series) - len(_closes)} "
+                        f"other recalculation(s). A diamond is the figure that stands as that "
+                        f"quarter's history; the points between are recalculations made inside "
+                        f"a quarter, each superseded by the next until the quarter closed. "
+                        + _carried_note_for(_quarter_rows))
                 else:
-                    st.info("No historical trends available.")
+                    st.info(
+                        "No score history yet for this market \N{EM DASH} it has had no "
+                        "composite to record. The register builds a quarter's figure from "
+                        "the data as it stood at that quarter's end, so history appears as "
+                        "soon as the four dimensions do.")
 
 
+
+# ----------------- PAGE: HISTORY -----------------
+#
+# What the register knew, quarter by quarter [user, 2026-09-27]. The scores
+# page answers "what is this market now"; this one answers "what did we score
+# it last quarter, and off what data" - which is the question a committee asks
+# when a number has moved.
+#
+# A quarter is added by being calculated: the current quarter's row is rewritten
+# by whatever calculation runs last inside it, and the moment the calendar turns
+# it closes and a new one begins. Nothing here is dated in code.
+
+elif page == "Signals":
+    st.title("🚦 Signals")
+
+    # ---- Signals ---------------------------------------------------------
+    #
+    # [user, 2026-09-28] "if an extraction is done and one indicator
+    # deteriorated or improved significantly the analyst will be aware of it."
+    #
+    # So this sits ABOVE the history, and answers one question: what moved, and
+    # is that good or bad news. Red is a deterioration, green an improvement,
+    # and which is which is the indicator's own business - reserves falling is
+    # bad, an exchange rate rising is bad, a governance score rising is good.
+    #
+    # Every threshold is seed data (signal_rules), computed fresh on each load:
+    # nothing is stored, so a signal disappears by itself when the next
+    # observation makes it untrue.
+    _country_row_sig = countries_df[countries_df["iso_code"] == selected_country_code]
+    _country_name_for_signals = (_country_row_sig["name"].values[0]
+                                 if not _country_row_sig.empty else selected_country_code)
+    _sig_defs = run_query("SELECT code, name FROM indicator_definitions;")
+    _sig_names = dict(zip(_sig_defs["code"], _sig_defs["name"]))
+    _sig_sources = run_query("SELECT code, name FROM data_sources;")
+    _sig_source_names = dict(zip(_sig_sources["code"], _sig_sources["name"]))
+    # The unit each banded indicator is measured in, for the band tables below.
+    _band_units = {"RESERVES_MONTHS_IMPORT": "months", "INFLATION": "%",
+                   "GDP_GROWTH": "%", "POLITICAL_STABILITY_WGI": "",
+                   "REGULATORY_QUALITY_WGI": "", "RULE_OF_LAW_WGI": ""}
+    _sig_conn = get_db_connection()
+    try:
+        _signals = signals_for(_sig_conn, selected_country_code)
+        _sig_rules = signal_rules(_sig_conn)
+        _last_run = run_query(
+            "SELECT MAX(retrieved_at) AS t FROM ingestion_runs WHERE status = 'SUCCESS';")
+    finally:
+        _sig_conn.close()
+    _sig_counts = signal_summary(_signals)
+    _last_run_at = (str(_last_run["t"].iloc[0])[:10]
+                    if not _last_run.empty and _last_run["t"].iloc[0] else None)
+
+    st.subheader(f"Signals \N{EM DASH} {_country_name_for_signals}")
+    _score_strip([
+        # The colour names the CATEGORY, not the count [user, 2026-09-28]: the
+        # deteriorations card is red whether it holds three or none, because it
+        # is the bad-news box. Colouring an empty red box green read as "this
+        # market is fine" in the same place a red box would say the opposite.
+        {"title": "Deteriorated", "value": str(_sig_counts["red"]),
+         "sub": ("moves that make this market riskier" if _sig_counts["red"]
+                 else "nothing has moved for the worse"),
+         "tone": "input"},
+        {"title": "Improved", "value": str(_sig_counts["green"]),
+         "sub": ("moves in the market's favour" if _sig_counts["green"]
+                 else "nothing has moved for the better"),
+         "tone": "ok"},
+        {"title": "From the latest extraction", "value": str(_sig_counts["new"]),
+         "sub": (f"arrived in the last {SIGNAL_NEW_DAYS} days"
+                 + (f" \N{MIDDLE DOT} last successful run {_last_run_at}"
+                    if _last_run_at else "")),
+         "tone": "review" if _sig_counts["new"] else "neutral"},
+        {"title": "On the score", "value": str(_sig_counts["scored"]),
+         "sub": "signals on an indicator the composite is built from",
+         "tone": "score" if _sig_counts["scored"] else "neutral"},
+    ])
+
+    if not _signals:
+        st.success(
+            "**No signal.** Nothing this market publishes has moved past its "
+            "threshold, and no scoring band has changed. The thresholds are in "
+            "**What raises a signal** below.")
+    else:
+        _sf1, _sf2 = st.columns([2, 2])
+        with _sf1:
+            _sig_filter = st.radio(
+                "Show", ["Everything", "Deteriorations only", "Improvements only"],
+                horizontal=True, key=f"sigfilter_{selected_country_code}")
+        with _sf2:
+            _scored_only = st.checkbox(
+                "Only indicators the composite is built from",
+                key=f"sigscored_{selected_country_code}")
+
+        _shown = [s for s in _signals
+                  if (_sig_filter == "Everything"
+                      or (_sig_filter == "Deteriorations only" and s["verdict"] == "RED")
+                      or (_sig_filter == "Improvements only" and s["verdict"] == "GREEN"))
+                  and (not _scored_only or s.get("role") == "scored")]
+
+        if not _shown:
+            st.info("No signal matches that filter.")
+        else:
+            _sig_df = pd.DataFrame([
+                {"": "\N{LARGE RED CIRCLE}" if s["verdict"] == "RED"
+                     else "\N{LARGE GREEN CIRCLE}",
+                 "Indicator": s["name"],
+                 "What moved": s["headline"],
+                 "Now": ("" if s.get("latest") is None
+                         else f"{s['latest']:,.2f}".rstrip("0").rstrip(".")),
+                 "Role": "Scored" if s.get("role") == "scored" else "Context",
+                 "Source": _sig_source_names.get(s.get("source"), s.get("source") or ""),
+                 "New": "Yes" if s.get("new") else ""}
+                for s in _shown])
+            _download_table(_sig_df, f"signals_{selected_country_code}",
+                            f"dl_signals_{selected_country_code}",
+                            sheet_name="Signals",
+                            label="Download these signals as Excel")
+            st.dataframe(_sig_df, width="stretch", hide_index=True,
+                         column_config={"": st.column_config.TextColumn(width="small"),
+                                        "What moved": st.column_config.TextColumn(width="large")})
+            st.caption(
+                "**What moved** is the change and the two dates compared; a band change is "
+                "named where one happened, because that is the move that changes the score. "
+                "**New** marks a value that reached the register in the last "
+                f"{SIGNAL_NEW_DAYS} days \N{EM DASH} what the latest extraction brought.")
+
+    with st.expander("What raises a signal", expanded=False):
+        # The rules as they are seeded, for the indicators this market has.
+        _shown_codes = {s["indicator_code"] for s in _signals}
+        _rules_df = pd.DataFrame([
+            {"Indicator": _sig_names.get(code, code),
+             "Good direction": "higher" if rule["direction"] == "UP_GOOD" else "lower",
+             "Compared with": f"{rule['window_days']} days earlier",
+             "Deterioration": ("\N{EM DASH}" if rule["red_move"] is None
+                               else f"{rule['red_move']:g}"
+                                    + ("%" if rule["measure"] == "PCT" else "")),
+             "Improvement": ("\N{EM DASH}" if rule["green_move"] is None
+                             else f"{rule['green_move']:g}"
+                                  + ("%" if rule["measure"] == "PCT" else "")),
+             "Band change alerts": "yes" if rule["watch_bands"] else "no",
+             "Role": "Scored" if rule["role"] == "scored" else "Context",
+             "Signalling now": "yes" if code in _shown_codes else "",
+             "Why this size": rule["note"] or ""}
+            for code, rule in sorted(_sig_rules.items(),
+                                     key=lambda kv: (kv[1]["role"] != "scored",
+                                                     _sig_names.get(kv[0], kv[0])))])
+        st.dataframe(_rules_df, width="stretch", hide_index=True,
+                     column_config={"Why this size": st.column_config.TextColumn(width="large")})
+        st.caption(
+            "Every threshold above is a row in `signal_rules` in the seed, so changing one "
+            "is a seed edit rather than a code change. A signal is raised when the move "
+            "passes the threshold OR when it crosses a scoring band; the comparison is "
+            "against the value the register held that many days earlier, and where no "
+            "value exists that far back there is no signal rather than a comparison with "
+            "whatever happens to be nearest. A series whose own newest value is older than "
+            "its window has stopped publishing: that is reported on the register's worklist "
+            "as missing data, never here as a move.")
+
+        # WHAT THE BANDS ARE. A row reading "band 4 -> 2" is unreadable without
+        # the boundaries, and they were three pages away on the methodology
+        # panel. Rendered from the seeded band tables, so they cannot disagree
+        # with the score that produced the signal.
+        _band_codes = []
+        for code, rule in _sig_rules.items():
+            if not rule["watch_bands"]:
+                continue
+            table_code = rule["band_indicator"] or code
+            if table_code not in [c for c, _u in _band_codes]:
+                _band_codes.append((table_code, _band_units.get(code, "")))
+        if _band_codes:
+            st.markdown("**What the bands are** \N{EM DASH} the scores a crossing moves between")
+            _band_cols = st.columns(min(len(_band_codes), 3))
+            for _n, (_code, _unit) in enumerate(_band_codes):
+                with _band_cols[_n % len(_band_cols)]:
+                    st.markdown(f"*{_sig_names.get(_code, _code)}*")
+                    _rows_for_band = seeded_band_rows(_bands_for(_code), _unit)
+                    st.markdown(
+                        ("| Score | Value |\n|---|---|\n"
+                         + "\n".join(f"| **{score}** | {text} |"
+                                     for score, text in _rows_for_band))
+                        if _rows_for_band else "no band table seeded")
+            st.caption(
+                "5 is always the lowest risk. Intervals include their lower value and "
+                "exclude their upper one, so a figure on a boundary belongs to the higher "
+                "band \N{EM DASH} the same rule the composite is scored with. The three "
+                "governance scores share one table, which is why a crossing means the same "
+                "thing whichever of them moved.")
+
+
+
+elif page == "History":
+    st.title("🗂 History")
+
+
+    _hist_quarters = recent_quarters(datetime.date.today())
+    _quarter_labels = {q["key"]: q["label"] for q in _hist_quarters}
+    _hist_conn = get_db_connection()
+    try:
+        _built = ensure_history(_hist_conn, selected_methodology)
+        _held = stored_quarters(_hist_conn, selected_methodology)
+    finally:
+        _hist_conn.close()
+    if _built:
+        _quarterly_trends.clear()
+
+    _quarter_countdown_notice()
+
+    if not _held:
+        st.info("No quarters recorded yet.")
+        st.stop()
+
+    # Newest first: the quarter people ask about is almost always the last one.
+    _options = [q for q in sorted(_held, reverse=True)]
+    _pick = st.selectbox(
+        "Quarter", _options,
+        format_func=lambda key: (
+            _quarter_labels.get(key, key)
+            + (" \N{MIDDLE DOT} in progress" if _hist_quarters and key == _hist_quarters[-1]["key"]
+               else "")),
+        key="history_quarter")
+
+    _hist_conn = get_db_connection()
+    try:
+        _hist_rows = read_quarter(_hist_conn, selected_methodology, _pick)
+    finally:
+        _hist_conn.close()
+
+    if not _hist_rows:
+        st.info("Nothing recorded for that quarter.")
+        st.stop()
+
+    _as_of = {r["as_of_date"] for r in _hist_rows}
+    _scored = [r for r in _hist_rows if r["composite"] is not None]
+    st.caption(
+        f"The register as it stood on **{', '.join(sorted(_as_of))}** \N{EM DASH} "
+        f"{len(_scored)} of {len(_hist_rows)} markets scored. Each figure is the one "
+        "that produced that quarter's score, read from the data published by then; "
+        "the convertibility assessment and the expropriation flag are single "
+        "judgements with no quarterly history, so they are the current ones and every "
+        "row says so.")
+
+    # Stored codes are for the database; the page is for a reader. Each is
+    # translated once, here, and anything not in the map passes through as
+    # itself rather than being dropped - a new basis must appear, not vanish.
+    _HIST_WORDS = {
+        "rating_basis": {"RECENT_WINDOW": "Agency, current",
+                         "VINTAGE_POOL": "Agency, within window",
+                         "LIC_DSA": "IMF debt distress (rule 2)",
+                         "ANALYST": "Analyst entry",
+                         "STALE_AGENCY": "Agency, out of date",
+                         "OXFORD_FALLBACK": "Oxford CREDR",
+                         "OXFORD_FALLBACK_STALE": "Oxford CREDR, out of date"},
+        "reserves_status": {"PRIMARY": "Oxford (primary)", "ANALYST": "Analyst entry",
+                            "FALLBACK": "Fallback basis", "STALE_FALLBACK": "Out of date",
+                            "INPUT_NEEDED": "No figure"},
+        "reserves_source": {"OXFORD_ECONOMICS": "Oxford", "FRED": "FRED",
+                            "WORLD_BANK": "World Bank",
+                            "TRADING_ECONOMICS_CALC": "Calculated"},
+        "flag_validity": {"NO_FLAG": "", "VALID": "Valid - caps the composite",
+                          "NOT_VALID_NO_PRECEDENT": "Not valid - no precedent"},
+        "k_source": {"REPATRIATION_SHEET": "Repatriation assessment",
+                     "RUBRIC": "Analyst rubric judgement"},
+        "expropriation_flag": {1: "Y", 0: "N", 1.0: "Y", 0.0: "N"},
+    }
+
+    def _hist_value(column, value):
+        words = _HIST_WORDS.get(column)
+        if words and value is not None and value in words:
+            return words[value]
+        return value
+
+    _hist_df = pd.DataFrame([
+        {"Country": row["country"],
+         **{heading: _hist_value(column, row[column])
+            for column, heading in HISTORY_COLUMNS}}
+        for row in _hist_rows])
+    # NULLABLE dtypes, not plain float: Streamlit prints a NaN in a plain
+    # numeric column as the word "None", which reads as a value. Int64/Float64
+    # render missing as empty, which is what it is.
+    for _col in _hist_df.columns:
+        _present = _hist_df[_col].dropna()
+        if _present.empty:
+            _hist_df[_col] = ""
+        elif _present.map(lambda v: isinstance(v, str)).all():
+            _hist_df[_col] = _hist_df[_col].fillna("")
+        else:
+            _numbers = pd.to_numeric(_hist_df[_col], errors="coerce").round(2)
+            _whole = bool((_numbers.dropna() % 1 == 0).all())
+            _hist_df[_col] = _numbers.astype("Int64" if _whole else "Float64")
+
+    _download_table(_hist_df, f"register_{_pick}", f"dl_history_{_pick}",
+                    sheet_name=_pick, label="Download this quarter as Excel")
+    st.dataframe(_hist_df, width="stretch", hide_index=True)
+
+    # How the register moved, quarter over quarter, in one picture.
+    with st.expander("Every market's composite, quarter by quarter", expanded=False):
+        _hist_conn = get_db_connection()
+        try:
+            _all_points = all_quarter_points(_hist_conn, selected_methodology)
+        finally:
+            _hist_conn.close()
+        _wide = pd.DataFrame([
+            {"Country": countries_df.set_index("iso_code")["name"].get(iso, iso),
+             **{label: value for label, value in points}}
+            for iso, points in _all_points.items()]).sort_values("Country")
+        # Every stored quarter, oldest first - not the trend's window: this
+        # view is the register's whole recorded history and grows by one column
+        # a quarter.
+        _moves = [c for c in _wide.columns if c != "Country"]
+        if len(_moves) > 1:
+            _first, _last = _wide[_moves[0]], _wide[_moves[-1]]
+            _wide["Change"] = pd.to_numeric(_last, errors="coerce") - \
+                pd.to_numeric(_first, errors="coerce")
+        _download_table(_wide, "composite_by_quarter", "dl_hist_wide",
+                        sheet_name="By quarter")
+        st.dataframe(_wide, width="stretch", hide_index=True)
+        st.caption(
+            "Blank means the register held no composite for that market in that "
+            "quarter \N{EM DASH} a dimension it could not score \N{EM DASH} never a zero.")
 
 elif page == "Change Log":
     st.title("\N{CLIPBOARD} Change Log")
@@ -4211,6 +5062,10 @@ elif page == "Change Log":
 elif page == "Data Ingestion Audit":
     st.title("🗄️ Ingestion Logging & Ingestor Trigger")
 
+    # Filled in once the ingestor list below exists; placed here so the
+    # button and the quarter-end countdown are the first things on the page.
+    _refresh_box = st.container()
+
     # Option to trigger a manual sync
     with st.expander("🔄 Ingestor Execution", expanded=True):
         # One trigger per source, all reporting the same way.
@@ -4318,6 +5173,86 @@ elif page == "Data Ingestion Audit":
                 (source_code,),
             )
             return run, int(after - before)
+
+        # ---- Refresh everything, then recalculate ---------------------------
+        #
+        # [user, 2026-09-27] One button at the top: pull every source, show what
+        # failed, recalculate the composites and write them into the quarter that
+        # is running. It is the action the quarter-end countdown above asks for, so
+        # it sits next to it.
+        #
+        # The per-source buttons below stay. This runs them all in order using the
+        # same helper, so a run started here is logged, counted and reported exactly
+        # as a single-source run is - there is no second path that could disagree.
+        with _refresh_box:
+            _quarter_countdown_notice()
+            _rc1, _rc2 = st.columns([1, 3])
+            _go = _rc1.button("\N{CLOCKWISE OPEN CIRCLE ARROW} Refresh all sources "
+                              "and recalculate", type="primary",
+                              key="refresh_everything")
+            _rc2.caption(
+                f"Runs all {len(INGESTORS)} ingestors in order, then recalculates every "
+                "market's composite and records it against the current quarter. Takes "
+                "several minutes: the scrapers fetch one market at a time. A source that "
+                "fails does not stop the others \N{EM DASH} it is reported here and in the "
+                "run log below.")
+            if _go:
+                _results = []
+                _log = st.empty()
+                _bar = st.progress(0.0)
+                for _n, (_label, _module, _cls, _code, _writes, _blurb) in enumerate(INGESTORS):
+                    _log.caption(f"Running **{_label}** \N{HORIZONTAL ELLIPSIS} "
+                                 f"({_n + 1} of {len(INGESTORS)})")
+                    try:
+                        _run, _added = _run_ingestor(_module, _cls, _code, _writes)
+                        _status = (_run["status"].iloc[0] if not _run.empty else "UNKNOWN")
+                        _detail = ""
+                        if _status != "SUCCESS" and not _run.empty:
+                            _detail = str(_run["raw_payload_ref"].iloc[0] or "")[:400]
+                    except Exception as _err:            # a missing dependency, a bad key
+                        _status, _added, _detail = "FAILED", 0, f"{type(_err).__name__}: {_err}"
+                    _results.append({"Source": _label, "Result": _status,
+                                     "New rows": _added, "Detail": _detail})
+                    _bar.progress((_n + 1) / len(INGESTORS))
+                _log.empty()
+
+                # Recalculate from what was just ingested, and write the current
+                # quarter. record_quarter REPLACES that quarter's rows, so running
+                # this twice in one quarter leaves one row per market, the newer.
+                _conn = get_db_connection()
+                try:
+                    _engine = calculate_operating_reference(
+                        datetime.date.today(), selected_methodology, conn=_conn)
+                    _gathered = gather_operating_reference(_conn)
+                    _quarter = record_quarter(_conn, selected_methodology, _gathered)
+                finally:
+                    _conn.close()
+                _operating_reference_all.clear()
+                _by_source_all.clear()
+                _quarterly_trends.clear()
+
+                _failed = [r for r in _results if r["Result"] != "SUCCESS"]
+                _rows_added = sum(r["New rows"] for r in _results)
+                if _failed:
+                    st.warning(
+                        f"**{len(_failed)} of {len(_results)} sources failed.** The rest "
+                        f"ran: {_rows_added} new observations. Scores were recalculated "
+                        "from what the register holds, which now includes everything that "
+                        "did arrive.")
+                else:
+                    st.success(f"All {len(_results)} sources ran \N{EM DASH} "
+                               f"{_rows_added} new observations.")
+                st.info(
+                    f"Recalculated: **{len(_engine['stored'])}** markets scored, "
+                    f"**{len(_engine['incomplete'])}** incomplete, recorded against "
+                    f"**{_quarter}**. The register and every profile now show these "
+                    "figures.")
+                st.dataframe(pd.DataFrame(_results), width="stretch", hide_index=True)
+                st.caption(
+                    "A failure here is also a row in the run log below, with its "
+                    "traceback in the raw payload \N{EM DASH} nothing about a failed run "
+                    "is only on this screen.")
+
 
         # ONE ROW PER SOURCE, not five columns side by side.
         #

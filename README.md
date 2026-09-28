@@ -12,20 +12,39 @@ methodology says is derived is computed in code and tested, never typed by hand.
 
 ## What it does
 
-- **All Countries** — the register: every market with its dimension scores, composite,
-  reserves cover and its status, FX volatility, ratings and data coverage. Searchable and
-  filterable; a worklist banner lists the markets waiting for analyst input.
-- **Country Risk Profile** — everything about one market in seven sections: Overview,
+- **All Countries** — the register: every market with its dimension scores, composite, band,
+  trend and appetite tier, reserve cover and its basis, and the currency measures. Filter by
+  region, band, tier, trend or expropriation flag, and by a **worklist** control per indicator
+  that shows which markets need review (a value standing on a weaker basis) or input (no value
+  at all). Underneath: a **column reference**, an **indicators-by-source** table giving each
+  publisher's own figure side by side, and a **methodology** panel explaining one indicator at
+  a time — every band table in it rendered from the database, so it cannot drift from the score.
+- **Country Risk Profile** — one market. The header is two cards, the composite and the trend;
+  the four dimension scores sit behind one click. Then a section per indicator — Overview,
   Sovereign risk rating, Reserves, Currency & trade risk, Governance, Expropriation,
-  Repatriation. Each section opens with its score, followed by charts and details.
+  Convertibility & transfer — each opening with its score, then the evidence, with the
+  explanations folded away. The convertibility section carries the repatriation assessment in
+  full: the three question scores with what each was decided on, every source with its date and
+  link, a copyable prompt for re-checking the market against those same sources, and a form that
+  opens on the current answers so a revision amends rather than retypes.
+- **Signals** — what moved, for the selected market. Each indicator's newest measured value is
+  compared with what the register held a window earlier, and the moves that matter are reported:
+  red for a deterioration, green for an improvement, with the thresholds held in the database and
+  shown on screen beside the band tables they use. A move that crosses a scoring band is reported
+  even when it is small, because that is the move that changes the composite.
+- **History** — the composite by quarter: every quarter the register has scored, with the inputs
+  each score was built from, a market-by-quarter view of the whole register, and an Excel export
+  of either. A countdown says how long the current quarter has left, because whatever is
+  calculated last inside a quarter is what that quarter keeps.
 - **Every table downloads as Excel** — styled, with a frozen header and a filter on
   every column, carrying exactly what is on screen.
-- **Analyst input where no source exists** — edit any indicator, enter assessments, log
-  expropriation events. Every entry records who, when and why.
+- **Analyst input where no source exists** — edit any indicator, revise the convertibility
+  assessment, log expropriation events. Every entry records who, when and why.
 - **Change Log** — every analyst entry for a market, newest first, with one-click undo.
   Undo never deletes: the record of what was changed stays.
-- **Data Ingestion Audit** — every source run with its status and raw response, and a
-  refresh button per source.
+- **Data Ingestion Audit** — every source run with its status and raw response, a refresh
+  button per source, and one button at the top that refreshes **every** source in turn,
+  recalculates the composites and records them against the current quarter.
 
 ## Data sources
 
@@ -59,8 +78,9 @@ python -m streamlit run frontend/app.py       # 3. open http://localhost:8501
 
 `run_setup.py` asks once for the Oxford Economics and FRED keys (press Enter to skip
 either), builds the database, loads every source — independently, so one failure never
-stops the rest — calculates the scores and prints a summary. About 15–20 minutes; safe to
-run again whenever the data should be refreshed.
+stops the rest — imports the repatriation assessment, calculates the scores, builds the last
+four quarters of score history so the trend works from day one, and prints a summary. About
+15–20 minutes; safe to run again whenever the data should be refreshed.
 
 Step-by-step installation, running a single source, and troubleshooting are in
 **[SPEC.md, Part A](SPEC.md#part-a--technology-stack-and-setup)**.
@@ -73,24 +93,37 @@ which is excluded from version control and must never be shared.
 
 Four dimensions, each scored **1–5 (5 = lowest risk)**:
 
-1. **Sovereign risk** — the weakest current agency rating (S&P, Moody's, Fitch), banded.
-2. **FX regime** — reserves adequacy and currency convertibility.
-3. **Transfer & repatriation** — analyst judgment; no external source exists.
-4. **Regulatory** — regulatory quality.
+1. **Sovereign** — the weakest current agency rating (S&P, Moody's, Fitch), banded, averaged
+   with political stability. Where no agency rating is current, the IMF's debt-distress rating
+   stands in; where neither exists, political stability alone, and the gap is recorded.
+2. **External & currency** — reserve cover in months of imports, averaged with the currency
+   score (the worst rolling three-month depreciation and the cumulative 36-month depreciation).
+3. **Convertibility & transfer** — the repatriation risk assessment's score: three questions
+   answered from IMF Article IV reports, monetary-authority texts and corroborating sources.
+   No external source publishes this.
+4. **Regulatory** — regulatory quality averaged with rule of law, from the World Bank's
+   governance indicators.
 
-The composite is their mean, mapped to a band (Excellent / Good / Moderate / High risk). The
-expropriation flag is shown beside the composite and never averaged into it. Every stored
-composite records, per input, the raw value, the score, the weight, and whether it came from
-a source, an assessment or an override — so any score can be explained after the fact.
+The composite is the mean of the four, rounded to one decimal, **capped at 2.5 where a valid
+expropriation flag stands** — a flag with no recorded precedent inside the methodology window is
+shown but does not cap. A market missing any dimension has no composite, and the register names
+which one: averaging what is present would quietly reward an absent input.
+
+The composite maps to a band (Excellent / Good / Moderate / High risk). Beside it, the **trend**
+reads the composite's own history by quarter and reports the most recent change, and the
+**appetite tier** follows from the two — the process consequence, from ExCo pre-approval to
+Standard.
 
 The complete rules, with every band table, are in **[SPEC.md, Part C](SPEC.md#part-c--scoring-rules)**.
 
 ## Project structure
 
 ```
-backend/        ingestion (one module per source), scoring, database access, tests
+backend/        ingestion (one module per source), scoring, signals, score history,
+                imports, exports, database access, tests
 db/             schema.sql, seed.sql, bootstrap.py
-frontend/       app.py - the Streamlit dashboard
+frontend/       app.py - the Streamlit dashboard; methodology.py - the per-indicator
+                explanations, filled from the database so they cannot go stale
 references/     two input files run_setup.py imports (see below)
 .streamlit/     dashboard configuration
 requirements.txt, .env.example

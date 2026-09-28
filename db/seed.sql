@@ -231,6 +231,7 @@ INSERT INTO indicator_definitions (code, name, category) VALUES
 -- 0-7. It measures CORPORATE non-payment risk, which is a different
 -- question from SOVEREIGN_RISK and not a substitute for it.
 ('FX_RISK_EPRE', 'Exchange Rate Risk - Oxford EPRE score (1-10, 1 = lowest risk)', 'Financial'),
+('SOVEREIGN_RATING_EPRE', 'Sovereign Risk - Oxford EPRE score (1-10, 1 = lowest risk)', 'Political'),
 ('TRADE_CREDIT_RISK', 'Trade Credit Risk - Coface via Oxford (0-7, 7 = lowest risk)', 'Financial'),
 -- FX_RATE_USD is the raw observation: units of domestic currency per US
 -- dollar, end of period, monthly. FX_VOLATILITY is DERIVED from it by
@@ -294,6 +295,10 @@ INSERT INTO indicator_definitions (code, name, category) VALUES
 -- The repatriation risk assessment [decision 2026-09-17]: its 1-5 Risk Score
 -- stands for dimension K. Imported by backend/imports/repatriation_sheet.py
 -- as analyst assessments, so it is on the Change Log and can be undone.
+('REPATRIATION_RAW_TOTAL', 'Repatriation assessment raw total (0-6, lower is better) - converts to the convertibility & transfer score', 'Financial'),
+('REPATRIATION_Q1', 'Repatriation Q1 - legal and regulatory framework (0-2, lower is better)', 'Financial'),
+('REPATRIATION_Q2', 'Repatriation Q2 - practical accessibility (0-2, lower is better)', 'Financial'),
+('REPATRIATION_Q3', 'Repatriation Q3 - recent direction (0-2, lower is better)', 'Financial'),
 ('REPATRIATION_RISK_SCORE', 'Repatriation risk score (1-5) from the repatriation risk assessment - used as convertibility & transfer', 'Financial'),
 -- A named event overriding the computed trend (Operating Reference section 6):
 -- value Improving / Stable / Deteriorating, the event in the justification,
@@ -533,6 +538,8 @@ INSERT INTO source_indicator_mappings (source_code, indicator_code, source_indic
 ('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_CREDR', 'CREDR', 'ANNUAL', 'CREDR_AAA_20',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
 ('OXFORD_ECONOMICS', 'FX_RISK_EPRE', 'RXCR_EPRE', 'ANNUAL', 'EPRE_1_10',
+ '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
+('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_EPRE', 'CREDR_EPRE', 'ANNUAL', 'EPRE_1_10',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
 ('OXFORD_ECONOMICS', 'TRADE_CREDIT_RISK', 'TRADR', 'ANNUAL', 'TRADR_0_7',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100)
@@ -1145,6 +1152,225 @@ INSERT INTO methodology_indicator_configs
 ('b0000000-0000-0000-0000-000000000007', 'v1.6.0-expropriation-draft', 'EXPROPRIATION_RISK', 1.0, 9131, 'STRICT')
 ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
     lookback_window_days = EXCLUDED.lookback_window_days;
+
+
+-- Repatriation assessment scoring bands [2026-09-27].
+--
+-- The workbook's own "Scoring Bands" lookup, the one that turns the three
+-- question scores into dimension K. It lived only in the spreadsheet, so an
+-- analyst revising a market's Q1/Q2/Q3 on the profile had nothing in the
+-- register to convert them with - and a second copy of the table in Python is
+-- exactly what SPEC.md forbids.
+--
+-- RAW TOTAL IS 0-6 AND LOWER IS BETTER, the opposite direction to every other
+-- band table here, because it counts concerns rather than measuring a strength.
+-- Bounds are lower-inclusive and upper-exclusive like the rest, so 2 and 3 both
+-- land in Moderate and 5 and 6 both in Very High, which is how the framework
+-- bands them.
+INSERT INTO methodologies (version, name) VALUES
+('v1.9.0-repatriation-draft', 'Repatriation assessment raw total to risk score')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000010', 'v1.9.0-repatriation-draft', 'REPATRIATION_RAW_TOTAL', 1.0, 0, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    weight = EXCLUDED.weight;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000010';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000010', 0.0, 1.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000010', 1.0, 2.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000010', 2.0, 4.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000010', 4.0, 5.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000010', 5.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+    DO UPDATE SET score = EXCLUDED.score;
+
+
+-- Repatriation assessment scoring bands [2026-09-27].
+--
+-- The workbook's own "Scoring Bands" lookup, the one that turns the three
+-- question scores into dimension K. It lived only in the spreadsheet, so an
+-- analyst revising a market's Q1/Q2/Q3 on the profile had nothing in the
+-- register to convert them with - and a second copy of the table in Python is
+-- exactly what SPEC.md forbids.
+--
+-- RAW TOTAL IS 0-6 AND LOWER IS BETTER, the opposite direction to every other
+-- band table here, because it counts concerns rather than measuring a strength.
+-- Bounds are lower-inclusive and upper-exclusive like the rest, so 2 and 3 both
+-- land in Moderate and 5 and 6 both in Very High, which is how the framework
+-- bands them.
+INSERT INTO methodologies (version, name) VALUES
+('v1.9.0-repatriation-draft', 'Repatriation assessment raw total to risk score')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000010', 'v1.9.0-repatriation-draft', 'REPATRIATION_RAW_TOTAL', 1.0, 0, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    weight = EXCLUDED.weight;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000010';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000010', 0.0, 1.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000010', 1.0, 2.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000010', 2.0, 4.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000010', 4.0, 5.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000010', 5.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+    DO UPDATE SET score = EXCLUDED.score;
+
+
+-- Repatriation assessment scoring bands [2026-09-27].
+--
+-- The workbook's own "Scoring Bands" lookup, the one that turns the three
+-- question scores into dimension K. It lived only in the spreadsheet, so an
+-- analyst revising a market's Q1/Q2/Q3 on the profile had nothing in the
+-- register to convert them with - and a second copy of the table in Python is
+-- exactly what SPEC.md forbids.
+--
+-- RAW TOTAL IS 0-6 AND LOWER IS BETTER, the opposite direction to every other
+-- band table here, because it counts concerns rather than measuring a strength.
+-- Bounds are lower-inclusive and upper-exclusive like the rest, so 2 and 3 both
+-- land in Moderate and 5 and 6 both in Very High, which is how the framework
+-- bands them.
+INSERT INTO methodologies (version, name) VALUES
+('v1.9.0-repatriation-draft', 'Repatriation assessment raw total to risk score')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000010', 'v1.9.0-repatriation-draft', 'REPATRIATION_RAW_TOTAL', 1.0, 0, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    weight = EXCLUDED.weight;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000010';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000010', 0.0, 1.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000010', 1.0, 2.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000010', 2.0, 4.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000010', 4.0, 5.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000010', 5.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+    DO UPDATE SET score = EXCLUDED.score;
+
+
+-- Repatriation assessment scoring bands [2026-09-27].
+--
+-- The workbook's own "Scoring Bands" lookup, the one that turns the three
+-- question scores into dimension K. It lived only in the spreadsheet, so an
+-- analyst revising a market's Q1/Q2/Q3 on the profile had nothing in the
+-- register to convert them with - and a second copy of the table in Python is
+-- exactly what SPEC.md forbids.
+--
+-- RAW TOTAL IS 0-6 AND LOWER IS BETTER, the opposite direction to every other
+-- band table here, because it counts concerns rather than measuring a strength.
+-- Bounds are lower-inclusive and upper-exclusive like the rest, so 2 and 3 both
+-- land in Moderate and 5 and 6 both in Very High, which is how the framework
+-- bands them.
+INSERT INTO methodologies (version, name) VALUES
+('v1.9.0-repatriation-draft', 'Repatriation assessment raw total to risk score')
+ON CONFLICT (version) DO NOTHING;
+
+INSERT INTO methodology_indicator_configs
+    (id, methodology_version, indicator_code, weight, lookback_window_days, imputation_strategy) VALUES
+('b0000000-0000-0000-0000-000000000010', 'v1.9.0-repatriation-draft', 'REPATRIATION_RAW_TOTAL', 1.0, 0, 'STRICT')
+ON CONFLICT (methodology_version, indicator_code) DO UPDATE SET
+    weight = EXCLUDED.weight;
+
+DELETE FROM methodology_indicator_bands
+ WHERE indicator_config_id = 'b0000000-0000-0000-0000-000000000010';
+
+INSERT INTO methodology_indicator_bands (indicator_config_id, lower_bound, upper_bound, input_value_exact, score) VALUES
+('b0000000-0000-0000-0000-000000000010', 0.0, 1.0, NULL, 5.0),
+('b0000000-0000-0000-0000-000000000010', 1.0, 2.0, NULL, 4.0),
+('b0000000-0000-0000-0000-000000000010', 2.0, 4.0, NULL, 3.0),
+('b0000000-0000-0000-0000-000000000010', 4.0, 5.0, NULL, 2.0),
+('b0000000-0000-0000-0000-000000000010', 5.0, NULL, NULL, 1.0)
+ON CONFLICT (indicator_config_id, COALESCE(lower_bound, -999999), COALESCE(upper_bound, 999999), COALESCE(input_value_exact, ''))
+    DO UPDATE SET score = EXCLUDED.score;
+
+
+-- Signal rules [2026-09-28]. Thresholds chosen against what each series
+-- actually does, and anchored on the methodology's own numbers wherever it has
+-- one: the reserve-cover trend threshold (1 month), the depreciation breach
+-- (10% over three months), a notch on the 20-point CREDR scale, a point on the
+-- 0-7 Coface scale, a band on the 1-5 repatriation scale.
+--
+-- Every row also watches its indicator's BAND table where it has one, so a
+-- small move that crosses a scoring boundary is reported even when the move
+-- itself is under the threshold - that is the move that changes the composite.
+INSERT INTO signal_rules
+    (indicator_code, window_days, tolerance_days, measure, direction,
+     red_move, green_move, watch_bands, role, note, band_indicator) VALUES
+-- Daily and monthly
+('FX_RATE_USD', 90, 10, 'PCT', 'UP_BAD', 10.0, 10.0, 0, 'scored',
+ 'Value lost or gained against the USD over three months. 10% is the breach the currency trend marker already uses.', NULL),
+('RESERVES_FX_USD', 90, 20, 'PCT', 'UP_GOOD', 10.0, 10.0, 0, 'context',
+ 'The reserve stock itself, over three months - it moves before the cover ratio does.', NULL),
+('RESERVES_MONTHS_IMPORT', 365, 60, 'ABS', 'UP_GOOD', 1.0, 1.0, 1, 'scored',
+ 'Oxford months of cover against the same series a year earlier; one month is the seeded trend threshold.', NULL),
+('RESERVES_MONTHS_IMPORT_GS', 365, 60, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
+ 'FRED goods-and-services basis. Not scored: SPEC section 5 bands are calibrated on goods only.', NULL),
+('RESERVES_MONTHS_IMPORT_WDI', 400, 120, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
+ 'World Bank basis, total reserves over goods and services. Not scored.', NULL),
+('RESERVES_MONTHS_IMPORT_IMF', 400, 120, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
+ 'The IMF ARA ratio. Not scored.', NULL),
+('RESERVES_FX_REPORTED', 120, 45, 'PCT', 'UP_GOOD', 15.0, 15.0, 0, 'context',
+ 'Reserves as the central bank reports them, in local units - the freshest reading, and an input to the calculated cover.', NULL),
+('IMPORTS_GOODS_REPORTED', 400, 120, 'PCT', 'UP_BAD', 25.0, NULL, 0, 'context',
+ 'The denominator of the calculated cover: a jump in imports cuts the ratio without reserves moving.', NULL),
+-- Annual
+('POLITICAL_STABILITY_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'scored',
+ 'Five points on the 0-100 absolute score, or any crossing of the 75/50/30/15 bands.', 'WGI_GOVERNANCE_SCORE'),
+('REGULATORY_QUALITY_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'scored',
+ 'The same five points, and the same shared governance band table.', 'WGI_GOVERNANCE_SCORE'),
+('RULE_OF_LAW_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'scored',
+ 'The same five points, and the same shared governance band table.', 'WGI_GOVERNANCE_SCORE'),
+('SOVEREIGN_RATING_CREDR', 400, 200, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
+ 'One point on Oxford AAA=20 is about one notch. Scored only where no agency rates the market.', NULL),
+('SOVEREIGN_RATING_EPRE', 400, 200, 'ABS', 'UP_BAD', 1.0, 1.0, 0, 'context',
+ 'Oxford EPRE, 1 = lowest risk, so a rise is a deterioration. Never scored.', NULL),
+('FX_RISK_EPRE', 400, 200, 'ABS', 'UP_BAD', 1.0, 1.0, 0, 'context',
+ 'Oxford exchange-rate risk, 1 = lowest risk, so a rise is a deterioration. Never scored.', NULL),
+('TRADE_CREDIT_RISK', 400, 200, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
+ 'Coface via Oxford, 0-7 where 7 is the lowest risk.', NULL),
+('INFLATION', 400, 200, 'ABS', 'UP_BAD', 5.0, 5.0, 1, 'context',
+ 'Five percentage points year on year.', NULL),
+-- Band-watching is OFF for growth, deliberately [2026-09-28]. Its band table
+-- has four bands for five scores - there is no 3 - because it was rescaled
+-- minimally when GDP left the composite, so a crossing reads as a two-band
+-- move for a fraction of a point: Tunisia 1.61% -> 2.49% showed "band 2 -> 4".
+-- The three-point threshold catches every real move; the band table is left
+-- alone because changing it is a methodology decision and nothing scores from
+-- it.
+('GDP_GROWTH', 400, 200, 'ABS', 'UP_GOOD', 3.0, 3.0, 0, 'context',
+ 'Three percentage points year on year. Growth turning negative shows as the move itself.', NULL),
+-- Judgements and categories
+('REPATRIATION_RISK_SCORE', 800, 800, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'scored',
+ 'A whole band on the 1-5 scale, 5 = lowest risk.', NULL),
+('LIC_DSA_RISK', 800, 800, 'CATEGORY', 'UP_GOOD', 1.0, 1.0, 0, 'scored',
+ 'Low / Moderate / High / In debt distress, compared through the seeded band scores.', NULL),
+('SOVEREIGN_RISK', 800, 800, 'CATEGORY', 'UP_GOOD', 1.0, 1.0, 0, 'scored',
+ 'The weakest agency rating, by band score. Agency actions are reported separately as upgrades and downgrades.', NULL)
+ON CONFLICT (indicator_code) DO UPDATE SET
+    band_indicator = excluded.band_indicator,
+    window_days = excluded.window_days,
+    tolerance_days = excluded.tolerance_days,
+    measure = excluded.measure,
+    direction = excluded.direction,
+    red_move = excluded.red_move,
+    green_move = excluded.green_move,
+    watch_bands = excluded.watch_bands,
+    role = excluded.role,
+    note = excluded.note;
 
 
 -- 8. Insert Tier Thresholds

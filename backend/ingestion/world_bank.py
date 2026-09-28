@@ -4,6 +4,7 @@ import json
 import httpx
 from typing import Dict, Any, List
 from backend.ingestion.base import BaseIngestor
+from backend.db import get_db_connection
 
 class WorldBankIngestor(BaseIngestor):
     """
@@ -13,6 +14,9 @@ class WorldBankIngestor(BaseIngestor):
 
     def __init__(self):
         super().__init__(source_code="WORLD_BANK")
+        # mapping id -> {iso: [observation]}, filled once per indicator.
+        self._cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        self._raw_payload_for_mapping = None
 
     def parse_wb_date(self, date_str: str) -> datetime.date:
         """
@@ -51,12 +55,29 @@ class WorldBankIngestor(BaseIngestor):
             
         raise ValueError(f"Unrecognized date format: {date_str}")
 
-    def fetch_and_parse(self, country_code: str, mapping: Dict[str, Any]) -> tuple[List[Dict[str, Any]], str]:
+    def _fetch_all_countries(self, mapping: Dict[str, Any]) -> None:
+        """One request per INDICATOR, for every market at once.
+
+        This used to be one request per (indicator, country): 54 markets x 2
+        indicators = 108 sequential calls, each with a 45-second timeout and a
+        retry. Under a run of that length the World Bank API slows down and
+        starts timing out, so a refresh took many minutes and looked stuck -
+        which is exactly what it did from the dashboard [user, 2026-09-28].
+
+        The API accepts a semicolon-separated list of countries in the path, so
+        the whole register is one call. The WGI ingestor has always worked this
+        way; this is the same pattern, and the parsed data is identical.
+        """
+        conn = get_db_connection()
+        try:
+            countries = self.get_active_countries(conn)
+        finally:
+            conn.close()
+
         indicator_code = mapping["source_indicator_code"]
-        
-        # World Bank uses 2-letter codes or 3-letter codes. 
-        # The API accepts 3-letter ISO codes (e.g., 'USA', 'ZAF') directly.
-        url = f"https://api.worldbank.org/v2/country/{country_code}/indicator/{indicator_code}"
+        url = (f"https://api.worldbank.org/v2/country/{';'.join(countries)}"
+               f"/indicator/{indicator_code}")
+
         # The window comes from the mapping, not from here. Reserve cover
         # (FI.RES.TOTL.MO) is the reason: several African economies last
         # reported it in the 1990s, and a fixed 2020-2026 window would return
@@ -67,68 +88,97 @@ class WorldBankIngestor(BaseIngestor):
         if isinstance(params_json, str):
             params_json = json.loads(params_json)
         date_range = (params_json or {}).get("DateRange", "2020:2026")
-        params = {
-            "date": date_range,
-            "format": "json",
-            "per_page": 500
-        }
-        
-        print(f"Fetching World Bank: {url} with params {params}")
-        
-        # Perform network request.
-        #
-        # 45 seconds, and one retry. The World Bank API slows down markedly
-        # under a run of sequential requests - 54 markets x 3 indicators - and
-        # at the old 15-second timeout a handful of countries failed for no
-        # reason other than queueing. A timeout that fires on a healthy
-        # request is indistinguishable, in the run log, from a source that is
-        # genuinely down.
+
+        # per_page must cover every country x every year in one page, or the
+        # response is silently truncated and the markets at the end of the
+        # alphabet come back empty.
+        years = 60
         try:
-            response = httpx.get(url, params=params, timeout=45.0)
+            first, last = (int(part) for part in str(date_range).split(":"))
+            years = max(1, last - first + 1)
+        except ValueError:
+            pass
+        params = {"date": date_range, "format": "json",
+                  "per_page": max(1000, len(countries) * years + 100)}
+
+        print(f"Fetching World Bank ({len(countries)} markets in one call): "
+              f"{indicator_code} {date_range}")
+
+        # 60 seconds and one retry: one batched call carries what 54 calls used
+        # to, so it is slower on its own and far faster in total.
+        try:
+            response = httpx.get(url, params=params, timeout=60.0)
         except httpx.TimeoutException:
-            print(f"World Bank timed out on {country_code}/{indicator_code}; retrying once")
-            response = httpx.get(url, params=params, timeout=45.0)
-        
-        # Log response status
+            print(f"World Bank timed out on {indicator_code}; retrying once")
+            response = httpx.get(url, params=params, timeout=60.0)
+
+        self._raw_payload_for_mapping = response.text
+        parsed: Dict[str, List[Dict[str, Any]]] = {}
+
         if response.status_code != 200:
             print(f"World Bank API error: HTTP {response.status_code}")
-            return [], response.text
+            self._cache[mapping["id"]] = parsed
+            return
 
-        raw_payload = response.text
-        
         try:
             data = response.json()
         except Exception as json_err:
             print(f"Failed to parse JSON response: {json_err}")
-            return [], raw_payload
+            self._cache[mapping["id"]] = parsed
+            return
 
-        # World Bank API returns a list where item 0 has metadata and item 1 has records
+        # item 0 is metadata, item 1 the records.
         if not isinstance(data, list) or len(data) < 2 or not isinstance(data[1], list):
-            print(f"World Bank response is empty or invalid format for {country_code} ({indicator_code}).")
-            return [], raw_payload
+            print(f"World Bank response is empty or invalid for {indicator_code}.")
+            self._cache[mapping["id"]] = parsed
+            return
 
-        observations = []
-        records = data[1]
-        
-        for record in records:
-            # Check for non-null value
-            val = record.get("value")
-            if val is None:
+        pages = data[0].get("pages") if isinstance(data[0], dict) else None
+        if pages and int(pages) > 1:
+            # Never silently drop the markets on page 2: the register would
+            # show them as "this source does not publish them".
+            print(f"World Bank returned {pages} pages for {indicator_code} - "
+                  f"raise per_page; only page 1 was read.")
+
+        for record in data[1]:
+            value = record.get("value")
+            if value is None:
                 continue
-                
+            iso = (record.get("countryiso3code")
+                   or (record.get("country") or {}).get("id"))
             date_val = record.get("date")
             try:
                 parsed_date = self.parse_wb_date(date_val)
-                observations.append({
-                    "as_of_date": parsed_date,
-                    "value": float(val),
-                    "source_vintage": f"WB_RELEASE_{date_val}" # default vintage tracking
-                })
             except Exception as e:
-                print(f"Failed to parse date '{date_val}' in observation: {e}")
+                print(f"Failed to parse date '{date_val}': {e}")
                 continue
+            parsed.setdefault(iso, []).append({
+                "as_of_date": parsed_date,
+                "value": float(value),
+                "source_vintage": f"WB_RELEASE_{date_val}",
+            })
 
-        return observations, raw_payload
+        found = sum(1 for iso in countries if parsed.get(iso))
+        print(f"  {indicator_code}: {len(data[1])} records, "
+              f"{found} of {len(countries)} markets carry a value")
+        self._cache[mapping["id"]] = parsed
+
+    def fetch_and_parse(self, country_code: str, mapping: Dict[str, Any]) -> tuple[List[Dict[str, Any]], str]:
+        """This market's rows out of the one batched response.
+
+        run_sync() calls this once per country; the fetch happens on the first
+        call for a mapping and every later call is a dictionary lookup.
+        """
+        mapping_id = mapping["id"]
+        raw_payload = None
+        if mapping_id not in self._cache:
+            self._fetch_all_countries(mapping)
+            # Only the call that performed the fetch returns the payload -
+            # run_sync() logs any truthy raw_payload, so later cache hits for
+            # the same mapping correctly log nothing.
+            raw_payload = self._raw_payload_for_mapping
+
+        return self._cache.get(mapping_id, {}).get(country_code, []), raw_payload
 
 
 # Runnable from the command line like every other ingestor. Without this,

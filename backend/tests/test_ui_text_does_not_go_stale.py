@@ -30,7 +30,11 @@ from pathlib import Path
 
 import pytest
 
-APP = Path(__file__).resolve().parents[2] / "frontend" / "app.py"
+FRONTEND = Path(__file__).resolve().parents[2] / "frontend"
+APP = FRONTEND / "app.py"
+# The methodology panel is prose about how each indicator is produced, so it
+# is the likeliest place for a typed band table or window to settle in.
+SCANNED = [APP, FRONTEND / "methodology.py"]
 
 # Only literal strings are examined - comments explaining WHY a number was
 # chosen are for the maintainer and never reach a screen.
@@ -53,19 +57,30 @@ ALLOWED = (
 
 
 def _visible_strings():
-    for number, line in enumerate(APP.read_text(encoding="utf-8").splitlines(), 1):
-        stripped = line.strip()
-        if stripped.startswith("#") or any(a in line for a in ALLOWED):
-            continue
-        for match in _STRING.findall(line):
-            yield number, match
+    """(where, text) for every user-visible string in the scanned files.
+
+    methodology.py is one triple-quoted block per indicator rather than a file
+    of short strings, so its lines are read as prose - the placeholders it
+    fills from the seed carry no digits, which is the point.
+    """
+    for path in SCANNED:
+        for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            stripped = line.strip()
+            if stripped.startswith("#") or any(a in line for a in ALLOWED):
+                continue
+            where = f"{path.name}:{number}"
+            if path.name == "methodology.py":
+                yield where, line
+                continue
+            for match in _STRING.findall(line):
+                yield where, match
 
 
 @pytest.mark.parametrize("pattern,why", STALE_PATTERNS,
                          ids=[p.pattern for p, _ in STALE_PATTERNS])
 def test_no_typed_facts_in_user_visible_text(pattern, why):
-    offenders = [f"app.py:{n}: {text!r}"
-                 for n, text in _visible_strings() if pattern.search(text)]
+    offenders = [f"{where}: {text!r}"
+                 for where, text in _visible_strings() if pattern.search(text)]
     assert not offenders, (
         f"User-visible text contains {why}.\n"
         + "\n".join(offenders)

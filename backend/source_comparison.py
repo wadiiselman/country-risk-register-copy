@@ -20,6 +20,8 @@ from __future__ import annotations
 import datetime
 from typing import Any, Dict, List, Optional
 
+from backend.db import use_latest_snapshot
+
 __all__ = ["GROUPS", "columns_for", "by_source_rows"]
 
 # group -> (label, [(column key, heading, what it measures)])
@@ -133,6 +135,9 @@ def by_source_rows(conn, gathered: Dict[str, Dict[str, Any]],
     """
     today = as_of or datetime.date.today()
     day = today.isoformat()
+    # Seventeen reads of the latest-observations view follow; one
+    # materialisation serves them all (backend/db.py).
+    use_latest_snapshot(conn)
     names = {r["iso_code"]: r["name"] for r in _rows(
         conn, "SELECT iso_code, name FROM countries ORDER BY name;")}
 

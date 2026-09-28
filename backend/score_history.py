@@ -164,17 +164,27 @@ def record_quarter(conn, version: str, gathered: Dict[str, Dict[str, Any]],
 
 
 def ensure_history(conn, version: str, today: Optional[datetime.date] = None,
-                   quarters: int = QUARTERS) -> List[str]:
-    """Compute and store any of the recent quarters not already held.
+                   quarters: int = QUARTERS, rebuild: bool = False) -> List[str]:
+    """Compute and store the recent quarters, by default only the missing ones.
 
-    Returns the quarter keys it had to compute - empty when everything was
-    already stored, which is the usual case: a closed quarter is rebuilt once
-    and then never changes.
+    Returns the quarter keys it computed - empty when everything was already
+    stored, which is the usual case.
+
+    `rebuild=True` recomputes every quarter in the window, and INGESTION MUST
+    ASK FOR IT [2026-09-28]. A closed quarter is normally left alone because the
+    observations behind it are append-only and dated, so recomputing would give
+    the same number. That stops being true when a source starts publishing a
+    FINER SERIES and backfills it: Oxford's move from annual to quarterly added
+    points dated 2025-12, 2026-03 and 2026-06 that the register did not hold
+    when those quarters were first computed, and seven to eight markets' scores
+    for those quarters changed as a result. The history is a reconstruction from
+    dated data, so when the dated data for a past quarter improves, the
+    reconstruction has to follow it.
     """
     today = today or datetime.date.today()
     wanted = recent_quarters(today, quarters)
     held = set(stored_quarters(conn, version))
-    missing = [q for q in wanted if q["key"] not in held]
+    missing = wanted if rebuild else [q for q in wanted if q["key"] not in held]
     if not missing:
         return []
 

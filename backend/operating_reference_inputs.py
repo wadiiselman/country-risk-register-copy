@@ -40,6 +40,7 @@ from __future__ import annotations
 import datetime
 from typing import Any, Dict, List, Optional
 
+from backend.db import use_latest_snapshot
 from backend.expropriation import flag_validity, precedent_window_start
 from backend.imports.repatriation_sheet import FLOOR_MARKER
 from backend.scoring.band_score import score_from_bands
@@ -233,6 +234,9 @@ def calculated_covers(conn, as_of: datetime.date,
 def reserves_resolutions(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict]:
     """Every market's reserves cover, resolved. {} if no window is seeded."""
     as_of = as_of or datetime.date.today()
+    # Several reads of the latest-observations view follow, and this is
+    # also called on its own by the dashboard - materialise once.
+    use_latest_snapshot(conn)
     window = _window_days(conn, "RESERVES_MONTHS_IMPORT")
     if window is None:
         return {}
@@ -318,6 +322,10 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
     """
     as_of = as_of or datetime.date.today()
     day = as_of.isoformat()
+    # Eight reads of the latest-observations view follow. Materialise it
+    # once for this connection (backend/db.py) - same rows, same answers,
+    # about a fifteenth of the time.
+    use_latest_snapshot(conn)
     countries = [r["iso_code"] for r in
                  _rows(conn, "SELECT iso_code FROM countries ORDER BY iso_code;")]
 

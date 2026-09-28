@@ -431,3 +431,79 @@ def test_dr_congo_comes_back_under_zar_in_a_monthly_response(monthly_entries):
     """Oxford answers with ITS region code; storage translates back to COD."""
     assert "ZAR" in monthly_entries
     assert "COD" not in monthly_entries
+
+
+# ---- picking a frequency per market ------------------------------------
+#
+# [user, 2026-09-28] "I need always the most recent data from all APIs, so the
+# frequency matters." Frequency is a property of the MARKET's series: Oxford
+# publishes South Africa's sovereign risk monthly to 2026-06 and Chad's
+# annually to 2024, and asking one frequency for everyone either loses markets
+# or loses months.
+
+def entry(annual=None, quarterly=None, monthly=None, end_year=2026, end_quarter=2):
+    return {
+        "LocationCode": "TUN",
+        "Metadata": {"HistoricalEndYear": end_year, "HistoricalEndQuarter": end_quarter,
+                     "LastUpdate": "22 September 2026"},
+        "AnnualData": annual or {},
+        "QuarterlyData": quarterly or {},
+        "MonthlyData": monthly or {},
+    }
+
+
+def test_the_freshest_frequency_wins():
+    """Monthly reaches 2026-06; annual stops at 2025-12. Take monthly."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "MONTHLY": entry(monthly={f"2026{m:02d}": 4.0 for m in range(1, 7)}),
+        "ANNUAL": entry(annual={"2024": 4.1, "2025": 4.0}),
+    }
+    assert ing.pick_frequency(replies, ["MONTHLY", "QUARTERLY", "ANNUAL"]) == "MONTHLY"
+
+
+def test_on_a_tie_the_coarsest_wins():
+    """Oxford UP-SAMPLES: where it holds one annual figure it repeats that
+    figure across the months. Keeping the monthly series there would store
+    twelve copies of one number and draw a staircase that reads as data."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "MONTHLY": entry(monthly={f"2025{m:02d}": 4.0 for m in range(1, 13)},
+                         end_year=2025, end_quarter=4),
+        "ANNUAL": entry(annual={"2024": 4.1, "2025": 4.0}, end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["MONTHLY", "QUARTERLY", "ANNUAL"]) == "ANNUAL"
+
+
+def test_a_coarser_frequency_can_be_the_fresher_one():
+    """Botswana and Mozambique: their monthly reserve series stops before their
+    annual one does."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "MONTHLY": entry(monthly={"202506": 3.0}, end_year=2025, end_quarter=2),
+        "ANNUAL": entry(annual={"2025": 3.2}, end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["MONTHLY", "QUARTERLY", "ANNUAL"]) == "ANNUAL"
+
+
+def test_a_series_with_nothing_measured_is_not_chosen():
+    ing = OxfordEconomicsIngestor()
+    only_projection = entry(annual={"2026": 4.0}, end_year=2024, end_quarter=4)
+    assert ing.pick_frequency({"ANNUAL": only_projection}, ["ANNUAL"]) is None
+
+
+def test_the_order_starts_at_the_mapping_and_adds_the_coarser_ones():
+    """The seed still says what a series is published at; the chain only adds
+    the fallbacks beneath it, so a quarterly mapping never asks for monthly."""
+    ing = OxfordEconomicsIngestor()
+    assert ing.frequency_order({"frequency": "MONTHLY"}) == ["MONTHLY", "QUARTERLY", "ANNUAL"]
+    assert ing.frequency_order({"frequency": "QUARTERLY"}) == ["QUARTERLY", "ANNUAL"]
+    assert ing.frequency_order({"frequency": "ANNUAL"}) == ["ANNUAL"]
+
+
+def test_newest_measured_ignores_a_period_that_has_not_ended():
+    """A 2026 annual point is a projection until 2026 ends, whatever the
+    source's own metadata says."""
+    ing = OxfordEconomicsIngestor()
+    e = entry(annual={"2025": 4.0, "2026": 4.2}, end_year=2026, end_quarter=4)
+    assert ing.newest_measured(e, "ANNUAL") == "2025-12-31"

@@ -535,13 +535,19 @@ INSERT INTO source_indicator_mappings (source_code, indicator_code, source_indic
 -- for the same reason at the other end.
 ('FRED', 'IMPORTS_GS_USD', 'SEE_SeriesByCountry', 'ANNUAL', 'USD_MN',
  '{"SeriesByCountry": {"DJI": "DJIBMUSD", "DZA": "DZABMUSD", "EGY": "EGYBMUSD", "LBY": "LBYBMUSD", "MAR": "MARBMUSD", "MRT": "MRTBMUSD", "SDN": "SDNBMUSD", "TUN": "TUNBMUSD"}, "ValueScale": 1e-06}', 100),
-('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_CREDR', 'CREDR', 'ANNUAL', 'CREDR_AAA_20',
+-- MONTHLY on the four risk series is the STARTING POINT of a chain, not a claim
+-- that Oxford publishes them monthly [2026-09-28]. The ingestor asks monthly,
+-- quarterly and annual, and each market keeps whichever reaches furthest: ten
+-- markets carry sovereign risk measured to 2026-06 monthly while the annual
+-- series stops at 2025-12, and on a tie the coarser series wins so an
+-- up-sampled figure is not stored twelve times.
+('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_CREDR', 'CREDR', 'MONTHLY', 'CREDR_AAA_20',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
-('OXFORD_ECONOMICS', 'FX_RISK_EPRE', 'RXCR_EPRE', 'ANNUAL', 'EPRE_1_10',
+('OXFORD_ECONOMICS', 'FX_RISK_EPRE', 'RXCR_EPRE', 'MONTHLY', 'EPRE_1_10',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
-('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_EPRE', 'CREDR_EPRE', 'ANNUAL', 'EPRE_1_10',
+('OXFORD_ECONOMICS', 'SOVEREIGN_RATING_EPRE', 'CREDR_EPRE', 'MONTHLY', 'EPRE_1_10',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100),
-('OXFORD_ECONOMICS', 'TRADE_CREDIT_RISK', 'TRADR', 'ANNUAL', 'TRADR_0_7',
+('OXFORD_ECONOMICS', 'TRADE_CREDIT_RISK', 'TRADR', 'MONTHLY', 'TRADR_0_7',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}, "ValueScale": 1}', 100)
 ON CONFLICT (source_code, indicator_code) DO UPDATE SET
     source_indicator_code = EXCLUDED.source_indicator_code,

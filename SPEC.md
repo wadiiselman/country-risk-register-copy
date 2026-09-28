@@ -398,6 +398,12 @@ that is a staleness problem for the worklist, not an alert.
 year for anything annual — and if no observation exists near that point, there is no signal
 rather than a comparison against whatever happens to be nearest.
 
+**A closed quarter is recomputed when its data improves.** Normally it is left alone: the
+observations behind it are append-only and dated, so recomputing gives the same number. That stops
+being true when a source starts publishing a finer series and backfills it - Oxford moving from
+annual to quarterly changed seven to eight markets per quarter - so every ingestion rebuilds the
+window.
+
 **Quarters accumulate; the trend does not.** Every quarter the register scores is kept, and the
 History page shows all of them. The trend reads only the last four, and takes the most recent
 quarter whose score *differs* — so a market that fell and has since held still reads

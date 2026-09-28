@@ -78,12 +78,12 @@ import calendar
 import datetime
 import json
 import os
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import httpx
 
 from backend.db import get_db_connection
-from backend.ingestion.base import BaseIngestor
+from backend.ingestion.base import BaseIngestor, is_future_period
 
 SOURCE_CODE = "OXFORD_ECONOMICS"
 DOWNLOAD_URL = "https://services.oxfordeconomics.com/api/download"
@@ -361,6 +361,61 @@ class OxfordEconomicsIngestor(BaseIngestor):
         return "monthly"
 
     # -------------------------------------------------------------- fetch
+    def frequency_order(self, mapping: Dict[str, Any]) -> List[str]:
+        """Frequencies to request, finest first, starting at the mapping's own.
+
+        The seed still says what a series is published at; this only adds the
+        coarser fallbacks beneath it, so a mapping set to QUARTERLY never asks
+        for monthly data that does not exist.
+        """
+        chain = ["MONTHLY", "QUARTERLY", "ANNUAL"]
+        start = mapping["frequency"].upper()
+        return chain[chain.index(start):] if start in chain else ["ANNUAL"]
+
+    def newest_measured(self, entry: Dict[str, Any], frequency: str) -> Optional[str]:
+        """The newest period in this entry that has actually been MEASURED.
+
+        None where the entry carries nothing measured - a series that is all
+        projection, or empty. Uses the same two rules the register stores by:
+        Oxford's own historical-end metadata, tightened by the calendar, since
+        a period that has not ENDED cannot have been measured.
+        """
+        observations, _metadata = self.parse_country(entry, frequency)
+        measured = [str(o["as_of_date"])[:10] for o in observations
+                    if not o.get("is_forecast")
+                    and not is_future_period(str(o["as_of_date"])[:10])]
+        return max(measured) if measured else None
+
+    def pick_frequency(self, by_frequency: Dict[str, Dict[str, Any]],
+                       order: Sequence[str]) -> Optional[str]:
+        """Which frequency to keep for ONE market, given each one's entry.
+
+        THE FRESHEST WINS, and on a tie the COARSEST does [user, 2026-09-28:
+        "I need always the most recent data"]. Frequency is a property of the
+        market's series, not of the indicator: Oxford publishes South Africa's
+        sovereign risk monthly to 2026-06 and Chad's annually to 2024, and
+        asking one frequency for everyone either loses markets or loses months.
+
+        Coarsest on a tie because Oxford UP-SAMPLES: where it has only an annual
+        figure it repeats that figure across the months, so taking the monthly
+        series there would store twelve copies of one number and draw a staircase
+        that reads as data. The finer series is kept only when it genuinely
+        reaches further.
+        """
+        best_frequency, best_end = None, None
+        for frequency in order:                      # finest first
+            entry = by_frequency.get(frequency)
+            if entry is None:
+                continue
+            end = self.newest_measured(entry, frequency)
+            if end is None:
+                continue
+            # >= and not >: the chain runs finest to coarsest, so an equal
+            # reach lets the COARSER one take it - which is the tie-break.
+            if best_end is None or end >= best_end:
+                best_frequency, best_end = frequency, end
+        return best_frequency
+
     def _post(self, mapping: Dict[str, Any], countries: List[str],
               frequency: str) -> Dict[str, Dict[str, Any]]:
         """One POST for a set of countries at one frequency, keyed back by ISO.
@@ -388,18 +443,28 @@ class OxfordEconomicsIngestor(BaseIngestor):
         return found
 
     def _fetch_all_countries(self, mapping: Dict[str, Any]) -> None:
-        """Every country, cached per mapping. Quarterly first, then annual.
+        """Every country, cached per mapping - each at ITS freshest frequency.
 
         Same shape as wgi.py: base.run_sync calls fetch_and_parse once per
-        country, but the API answers many at once, so the calls are made on
-        the first country and sliced thereafter.
+        country, but the API answers many at once, so the calls are made on the
+        first country and sliced thereafter.
 
-        TWO calls, not one, because frequency is a property of the COUNTRY's
-        series and not of the indicator. Only 13 of the register's 27 carry
-        this series quarterly; for the rest a quarterly request returns them
-        not at all - no entry, no error, no empty QuarterlyData to notice.
-        Asking once and stopping there silently loses half the register, so
-        whatever the quarterly call omits is re-requested annually.
+        THREE calls, not one, because frequency is a property of the COUNTRY's
+        series and not of the indicator, and because Oxford's coverage and its
+        freshness both depend on what is asked for:
+
+          * a MONTHLY request for sovereign risk returns 44 markets, ten of them
+            measured to 2026-06; the ANNUAL request returns the same 44 but
+            stops at 2025-12;
+          * a QUARTERLY request for the rating average returns 13 markets, the
+            ANNUAL one 30 - asking either alone loses something;
+          * reserves are freshest monthly for 44 markets and ANNUAL for two
+            (Botswana, Mozambique), whose monthly series stops earlier.
+
+        So every frequency is requested and each market keeps the one whose
+        newest MEASURED period reaches furthest (pick_frequency). A market that
+        no frequency returns is recorded as not covered, never raised: that is a
+        coverage fact about frontier markets, not a broken run.
         """
         if not self.api_key:
             raise MissingApiKey(
@@ -412,22 +477,33 @@ class OxfordEconomicsIngestor(BaseIngestor):
         finally:
             conn.close()
 
-        preferred = mapping["frequency"].upper()
-        found = self._post(mapping, countries, preferred)
-        per_country_frequency = {iso: preferred for iso in found}
+        order = self.frequency_order(mapping)
+        replies = {}
+        for frequency in order:
+            try:
+                replies[frequency] = self._post(mapping, countries, frequency)
+            except httpx.HTTPStatusError as error:
+                # One frequency refused is not the run: the others still answer.
+                print(f"Oxford {mapping['source_indicator_code']} {frequency}: "
+                      f"HTTP {error.response.status_code}")
+                replies[frequency] = {}
 
-        fallback = "ANNUAL" if preferred == "QUARTERLY" else "QUARTERLY"
-        still_missing = [c for c in countries if c not in found]
-        if still_missing:
-            for iso, entry in self._post(mapping, still_missing, fallback).items():
-                found[iso] = entry
-                per_country_frequency[iso] = fallback
+        found, per_country_frequency = {}, {}
+        for iso in countries:
+            by_frequency = {f: replies[f][iso] for f in order
+                            if iso in replies.get(f, {})}
+            if not by_frequency:
+                continue
+            chosen = self.pick_frequency(by_frequency, order)
+            if chosen is None:
+                # Returned, but with nothing measured - keep the finest reply so
+                # the projection is still visible on the page, flagged as one.
+                chosen = next(iter(by_frequency))
+            found[iso] = by_frequency[chosen]
+            per_country_frequency[iso] = chosen
 
         self._cache[mapping["id"]] = found
         self._frequency[mapping["id"]] = per_country_frequency
-        # Requested at both frequencies and returned by neither. Recorded,
-        # never raised: a country Oxford does not carry is a coverage fact
-        # about the frontier markets in this register, not a broken run.
         self._missing[mapping["id"]] = [c for c in countries if c not in found]
 
     def fetch_and_parse(self, country_code: str,

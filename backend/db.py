@@ -106,3 +106,52 @@ def execute_query(query: str, params: tuple = None, fetch: bool = True) -> Optio
         raise
     finally:
         conn.close()
+
+# ---- Reading the latest observations many times over -----------------------
+#
+# v_latest_quantitative_observations ranks EVERY row in an append-only table -
+# 356,000 of them and growing by a full set per ingestion run - before any
+# filter in the calling query can apply. SQLite cannot push a predicate into a
+# windowed CTE, so one narrow lookup costs the same full ranking as a whole
+# scan: about 1.3 seconds each. Gathering the register's four dimensions makes
+# eight such calls and the by-source comparison seventeen, which is where the
+# dashboard's 55-second pauses came from.
+#
+# This materialises that view ONCE per connection into a TEMP table of the same
+# name. A temp table shadows a main-schema view, so every existing query reads
+# the materialised rows without being rewritten - the SQL, and the answers, are
+# untouched (verified row for row).
+#
+# THE ONE RULE: never call this on a connection that also WRITES observations.
+# The snapshot is taken at that moment and does not see later inserts, so an
+# ingestion run reading its own writes back would read the world as it was
+# before the run. Ingestion opens its own connections and never calls this.
+_SNAPSHOT_VIEW = "v_latest_quantitative_observations"
+
+
+def use_latest_snapshot(conn) -> bool:
+    """Materialise the latest-observations view for this connection.
+
+    Idempotent: the second call on the same connection does nothing. Returns
+    True if it built the snapshot, False if one was already there.
+    """
+    with conn.cursor() as cur:
+        cur.execute("SELECT 1 FROM temp.sqlite_master WHERE type = 'table' "
+                    "AND name = ?;", (_SNAPSHOT_VIEW,))
+        if cur.fetchone():
+            return False
+        cur.execute(f"CREATE TEMP TABLE {_SNAPSHOT_VIEW} AS "
+                    f"SELECT * FROM main.{_SNAPSHOT_VIEW};")
+        # The two shapes every caller reads by: one indicator's series for every
+        # market, and one market's whole record.
+        cur.execute(f"CREATE INDEX temp.idx_snapshot_mapping ON {_SNAPSHOT_VIEW} "
+                    f"(source_indicator_mapping_id, country_code, as_of_date);")
+        cur.execute(f"CREATE INDEX temp.idx_snapshot_country ON {_SNAPSHOT_VIEW} "
+                    f"(country_code, as_of_date);")
+    return True
+
+
+def drop_latest_snapshot(conn) -> None:
+    """Forget the snapshot, so the next read sees the live view again."""
+    with conn.cursor() as cur:
+        cur.execute(f"DROP TABLE IF EXISTS temp.{_SNAPSHOT_VIEW};")

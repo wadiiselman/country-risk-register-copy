@@ -402,11 +402,37 @@ def _period_of(iso_date):
         return ""
 
 
+# How long a computed view of the register is reused for.
+#
+# These are expensive reads, not state: every analyst write clears them
+# explicitly (run_command / run_commands) and so does the refresh button, so
+# a long life cannot show a stale answer after a change made in the app. It
+# only decides how often someone pays the rebuild for data that arrived from
+# outside - an ingestion run in another terminal.
+CACHE_TTL_SECONDS = 1800
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS, show_spinner=False)
 def run_query(query, params=None):
+    """One read, cached by (query, params).
+
+    CACHED because Streamlit reruns the whole script on every interaction, and
+    a page re-asks the same questions each time: the country profile alone makes
+    fifteen reads of the latest-observations view, and every one of them was
+    paid again when a section was expanded or a tab was clicked.
+
+    Safe to cache because nothing here is state: every analyst write goes
+    through run_command / run_commands, which clear this alongside the other
+    caches, and the refresh button clears it too. The TTL only decides how long
+    data that arrived from OUTSIDE the app - an ingestion run in another
+    terminal - can go unnoticed.
+
+    Streamlit returns a copy of a cached DataFrame, so a caller that edits the
+    result cannot corrupt the cache.
+    """
     conn = get_db_connection()
     try:
-        df = pd.read_sql_query(query, conn, params=params)
-        return df
+        return pd.read_sql_query(query, conn, params=params)
     finally:
         conn.close()
 
@@ -423,6 +449,9 @@ def run_command(sql, params=None):
     _operating_reference_all.clear()
     _by_source_all.clear()
     _quarterly_trends.clear()
+    _reserves_resolutions.clear()
+    _fx_volatility_all.clear()
+    run_query.clear()
 
 
 def run_commands(statements):
@@ -442,9 +471,13 @@ def run_commands(statements):
     _operating_reference_all.clear()
     _by_source_all.clear()
     _quarterly_trends.clear()
+    _reserves_resolutions.clear()
+    _fx_volatility_all.clear()
+    run_query.clear()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Reading the register\N{HORIZONTAL ELLIPSIS}")
 def _operating_reference_all():
     """Every market's Operating Reference inputs, dimensions and composite.
 
@@ -462,7 +495,8 @@ def _operating_reference_all():
         conn.close()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Reading the score history\N{HORIZONTAL ELLIPSIS}")
 def _quarterly_trends():
     """Every market's trend, read from its own composite by quarter.
 
@@ -482,7 +516,60 @@ def _quarterly_trends():
         conn.close()
 
 
-@st.cache_data(ttl=300, show_spinner=False)
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Measuring currency volatility\N{HORIZONTAL ELLIPSIS}")
+def _fx_volatility_all():
+    """{iso: (volatility %, score)} for every market, from its own series.
+
+    Per SOURCE, so the same single-series rule the profile uses applies here:
+    the register table and the country page must not disagree about a market's
+    volatility, and they would if one spliced two feeds and the other did not.
+    """
+    from backend.scoring.fx_volatility import (
+        annualised_volatility, choose_series, infer_frequency,
+        score_volatility, window_for_period)
+
+    cfg = run_query(
+        """
+        SELECT b.lower_bound, b.upper_bound, b.score, c.lookback_window_days
+        FROM methodology_indicator_bands b
+        JOIN methodology_indicator_configs c ON b.indicator_config_id = c.id
+        WHERE c.indicator_code = 'FX_VOLATILITY'
+        ORDER BY COALESCE(b.lower_bound, -999999);
+        """)
+    bands = cfg.to_dict("records") if not cfg.empty else []
+    days = int(cfg["lookback_window_days"].iloc[0]) if not cfg.empty else 365
+
+    rates_df = run_query(
+        """
+        SELECT qo.country_code, sim.source_code, qo.as_of_date, qo.value
+        FROM v_latest_quantitative_observations qo
+        JOIN source_indicator_mappings sim
+          ON qo.source_indicator_mapping_id = sim.id
+        WHERE sim.indicator_code = 'FX_RATE_USD'
+        ORDER BY qo.country_code, qo.as_of_date;
+        """)
+    out = {}
+    if rates_df.empty:
+        return out
+    for iso, frame in rates_df.groupby("country_code"):
+        by_source = {src: list(zip(g["as_of_date"], g["value"]))
+                     for src, g in frame.groupby("source_code")}
+        _, rates = choose_series(by_source, FX_SOURCE_PRIORITY)
+        if not rates:
+            continue
+        frequency = infer_frequency(rates)
+        if not frequency:
+            continue
+        value = annualised_volatility(
+            rates, window=window_for_period(rates, days), frequency=frequency)
+        if value is not None:
+            out[iso] = (value, score_volatility(value, bands))
+    return out
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Comparing the sources\N{HORIZONTAL ELLIPSIS}")
 def _by_source_all():
     """Every market's figure from every source, one row each.
 
@@ -976,6 +1063,17 @@ CONTEXT_VOL_DAYS = 365
 DEPRECIATION_WINDOW_MONTHS = 3
 
 
+def _volatility_window_days():
+    """The FX volatility lookback, from the seed. None if it is not seeded."""
+    df = run_query(
+        "SELECT lookback_window_days FROM methodology_indicator_configs "
+        "WHERE indicator_code = 'FX_VOLATILITY' AND lookback_window_days IS NOT NULL "
+        "LIMIT 1;")
+    if df.empty or pd.isna(df["lookback_window_days"].iloc[0]):
+        return None
+    return int(df["lookback_window_days"].iloc[0])
+
+
 def _window_label(days):
     """1095 -> '3 years', 365 -> '1 year', anything else -> 'N days'."""
     if not days:
@@ -1221,8 +1319,15 @@ def _reserves_status_text(res):
     return text
 
 
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Resolving reserve cover\N{HORIZONTAL ELLIPSIS}")
 def _reserves_resolutions():
-    """Every market's reserves cover, resolved - see reserves_resolutions()."""
+    """Every market's reserves cover, resolved - see reserves_resolutions().
+
+    CACHED: this reads the whole register and was being recomputed on every
+    rerun, which is every filter change on All Countries - seven seconds a
+    click. Cleared by the same writes that clear the gatherer.
+    """
     conn = get_db_connection()
     try:
         return backend_reserves_resolutions(conn)
@@ -1437,59 +1542,17 @@ if page == "All Countries":
         """
     )
 
-    # FX volatility is DERIVED, not stored, so it is computed here from the
+    # FX volatility is DERIVED, not stored, so it is computed from the
     # effective rate series - the same function the profile page uses, so the
-    # two can never disagree.
-    from backend.scoring.fx_volatility import (
-        annualised_volatility, choose_series, infer_frequency,
-        score_volatility, window_for_period)
+    # two can never disagree. CACHED: it reads the daily series for every
+    # market and was recomputed on every rerun, which is every filter click.
+    vol_by_country = _fx_volatility_all()
 
-    vol_cfg = run_query(
-        """
-        SELECT b.lower_bound, b.upper_bound, b.score, c.lookback_window_days
-        FROM methodology_indicator_bands b
-        JOIN methodology_indicator_configs c ON b.indicator_config_id = c.id
-        WHERE c.indicator_code = 'FX_VOLATILITY'
-        ORDER BY COALESCE(b.lower_bound, -999999);
-        """
-    )
-    vol_bands = vol_cfg.to_dict("records") if not vol_cfg.empty else []
-    vol_days = int(vol_cfg["lookback_window_days"].iloc[0]) if not vol_cfg.empty else 365
-
-    # Per SOURCE, so the same single-series rule the profile uses applies
-    # here: the register table and the country page must not disagree about
-    # a country's volatility, and they would if one spliced and the other
-    # did not.
-    fx_all = run_query(
-        """
-        SELECT qo.country_code, sim.source_code, qo.as_of_date, qo.value
-        FROM v_latest_quantitative_observations qo
-        JOIN source_indicator_mappings sim
-          ON qo.source_indicator_mapping_id = sim.id
-        WHERE sim.indicator_code = 'FX_RATE_USD'
-        ORDER BY qo.country_code, qo.as_of_date;
-        """
-    )
-    vol_by_country = {}
     # Depreciation is the gatherer's - the figure dimension J is built from.
     dep_by_country = {
         iso: (d["value"], d["score"])
         for iso, d in ((i, _or(i, "components", "depreciation"))
                        for i in _or_all) if d and d["value"] is not None}
-    if not fx_all.empty:
-        for iso, frame in fx_all.groupby("country_code"):
-            by_source = {src: list(zip(g["as_of_date"], g["value"]))
-                         for src, g in frame.groupby("source_code")}
-            _, rates = choose_series(by_source, FX_SOURCE_PRIORITY)
-            if not rates:
-                continue
-            freq = infer_frequency(rates)
-            if not freq:
-                continue
-            v = annualised_volatility(
-                rates, window=window_for_period(rates, vol_days), frequency=freq)
-            if v is not None:
-                vol_by_country[iso] = (v, score_volatility(v, vol_bands))
 
     reg_df = base_df
     reg_df = reg_df.merge(flags_df, how="left", left_on="iso_code", right_on="country_code")
@@ -1674,25 +1737,51 @@ if page == "All Countries":
             # so missing values render as blank instead of "4.0"/NaN.
             return _num(name, 0).astype("Int64")
 
-        # Reorganised 2026-09-27 [user]: identity, then the composite view,
-        # then the four dimensions, then what qualifies them (flag, missing
-        # dimension, what needs attention), then the reserves and currency
-        # detail behind dimension J. The raw per-SOURCE figures that used to
-        # trail this table - reserves stock, GDP, CPI, the agency ratings as
-        # one string, EPRE, trade credit - moved to "Indicators by source"
-        # below, where each source has its own column and can be compared.
+        # Reorganised 2026-09-28 [user: "put only the indicators taken into
+        # consideration in the scoring, as main or fallback, and the scores
+        # relevant to the scoring"].
+        #
+        # The order is the reading order: the VERDICT first - how bad, which
+        # way, what it means for process, and whether a flag caps it - then one
+        # GROUP PER DIMENSION, each running inputs -> the score they produce.
+        # Nothing that does not feed a score is here any more: the coverage
+        # count, the reserve stock, GDP, inflation, the agency strings, EPRE and
+        # trade credit all live in "Indicators by source" below, where each
+        # publisher's own figure can be compared.
+        #
+        # Reserve cover and the rating each carry a BASIS column, because both
+        # can come from a fallback and a low score is unreadable without knowing
+        # which: "3.68 on Oxford" and "3.68, out of date" are different facts.
+        _rating_of = lambda iso, key: ((_or(iso, "components", "rating") or {}).get(key))
+
+        _RATING_BASIS = {
+            "RECENT_WINDOW": "Agency, current",
+            "VINTAGE_POOL": "Agency, in window",
+            "STALE_AGENCY": "Agency, out of date",
+            "LIC_DSA": "IMF debt distress",
+            "ANALYST": "Analyst entry",
+            "OXFORD_FALLBACK": "Oxford CREDR",
+            "OXFORD_FALLBACK_STALE": "Oxford CREDR, out of date",
+        }
+
+        def _rating_basis(iso):
+            if _or(iso, "components", "rating_gap") == "NO_RATING":
+                return "Political stability alone"
+            basis = _rating_of(iso, "basis")
+            return _RATING_BASIS.get(basis, basis or "")
+
+        def _component(name, key):
+            return filtered_df["iso_code"].map(
+                lambda i: (_or(i, "components", name) or {}).get(key))
+
         display_df = pd.DataFrame({
+            # ---- what the register concludes ----------------------------
             "Country": filtered_df["name"],
             "Region": filtered_df["region"].fillna(""),
-            # Operating Reference v1.0: four dimensions, equally weighted.
             "Composite": _num("overall_score", 1),
             "Band": filtered_df["tier_name"].fillna(""),
             "Trend": filtered_df["trend"].fillna(""),
             "Appetite tier": filtered_df["appetite_tier"].fillna(""),
-            "Sovereign": _dim_col("dim_I"),
-            "External & currency": _dim_col("dim_J"),
-            "Convertibility & transfer": _dim_col("dim_K"),
-            "Regulatory": _dim_col("dim_L"),
             # SQLite returns the flag as the INTEGER 0/1, which a
             # {True: "Y", False: "N"} lookup never matches - every market
             # read "None". No confirmed flag shows blank.
@@ -1702,18 +1791,38 @@ if page == "All Countries":
                             else "Y - not valid, no precedent")
                            if r.get("flag") == 1 else ("N" if r.get("flag") == 0 else "")),
                 axis=1),
-            "Missing": filtered_df["missing"].fillna(""),
-            "Needs attention": filtered_df["status_text"],
-            "Reserves (mo)": _num("reserves_months", 2),
-            "Reserves as of": filtered_df.get(
-                "reserves_as_of", pd.Series(dtype=object)).map(_period_of).fillna(""),
-            "Reserves status": filtered_df.get(
+
+            # ---- sovereign: rating and political stability ---------------
+            "Rating": filtered_df["iso_code"].map(
+                lambda i: _rating_of(i, "value") or ""),
+            "Rating basis": filtered_df["iso_code"].map(_rating_basis),
+            "Political stability": pd.to_numeric(
+                _component("political_stability", "value"), errors="coerce").round(1),
+            "Sovereign": _dim_col("dim_I"),
+
+            # ---- external & currency: cover and the two depreciations ----
+            "Reserve cover (mo)": _num("reserves_months", 2),
+            "Cover basis": filtered_df.get(
                 "reserves_status", pd.Series(dtype=object)).fillna(""),
-            # Operating Reference: worst rolling window, % of value lost.
+            "Cover as of": filtered_df.get(
+                "reserves_as_of", pd.Series(dtype=object)).map(_period_of).fillna(""),
             f"Worst {DEPRECIATION_WINDOW_MONTHS}m depreciation %": _num("fx_depreciation", 1),
             f"{_dep36_months()}m depreciation %": _num("dep36", 1),
-            "Currency score": _dim_col("currency_score"),
-            "Indicators held": _num("coverage", 0).astype("Int64"),
+            "Currency": _dim_col("currency_score"),
+            "External & currency": _dim_col("dim_J"),
+
+            # ---- convertibility & transfer -------------------------------
+            "Convertibility & transfer": _dim_col("dim_K"),
+
+            # ---- regulatory: the two governance scores -------------------
+            "Regulatory quality": pd.to_numeric(
+                _component("regulatory_quality", "value"), errors="coerce").round(1),
+            "Rule of law": pd.to_numeric(
+                _component("rule_of_law", "value"), errors="coerce").round(1),
+            "Regulatory": _dim_col("dim_L"),
+
+            # ---- what needs a person -------------------------------------
+            "Needs attention": filtered_df["status_text"],
         })
 
         _download_table(display_df, "country_risk_register", "dl_register",
@@ -1753,46 +1862,58 @@ if page == "All Countries":
     # below the source comparison, three screens from the columns it explains.
     with st.expander("Column reference"):
         st.markdown(
-            f"- **Composite** \N{EM DASH} the average of the four dimensions rounded to one decimal, capped at "
-            f"{EXPROPRIATION_CAP} by a valid flag; blank until all four dimensions exist\n"
-            "- **Band** \N{EM DASH} the composite's descriptive band, from the seeded band table\n"
-            "- **Trend** \N{EM DASH} the composite recomputed at each of the last four quarter-ends and "
-            "compared with today: the verdict takes the most recent quarter whose score DIFFERS, so a market "
-            "that fell and has since held still reads Deteriorating. Blank until there are two scores to "
-            "compare\n"
-            "- **Appetite tier** \N{EM DASH} the process consequence, from the seeded tier table\n"
+            "The table reads left to right as **the verdict, then why**: what the register "
+            "concludes, then one group per dimension running *inputs \N{RIGHTWARDS ARROW} the "
+            "score they produce*. Only what feeds a score is here; every other figure each "
+            "publisher gives is in **Indicators by source** below.\n\n"
+            "**What the register concludes**\n\n"
+            f"- **Composite** \N{EM DASH} the average of the four dimension scores rounded to one "
+            f"decimal, capped at {EXPROPRIATION_CAP} by a valid expropriation flag; blank until "
+            f"all four exist\n"
+            "- **Band** \N{EM DASH} the composite's descriptive band, from the seeded table\n"
+            "- **Trend** \N{EM DASH} the composite's own history by quarter: the verdict takes the "
+            "most recent quarter whose score DIFFERS, so a market that fell and has since held "
+            "still reads Deteriorating. Blank until two quarters can be compared\n"
+            "- **Appetite tier** \N{EM DASH} the process consequence, from the composite and that "
+            "trend\n"
+            "- **Expropriation** \N{EM DASH} the officer-confirmed flag. A Y with no recorded "
+            f"precedent is *not valid* and does not cap; a valid one holds the composite at "
+            f"{EXPROPRIATION_CAP}\n\n"
+            "**Sovereign**\n\n"
+            "- **Rating** and **Rating basis** \N{EM DASH} the rating the score is built on, and "
+            "where it came from: *Agency, current* (an agency acted inside the eligibility "
+            "window), *Agency, in window*, *Agency, out of date*, *IMF debt distress* (rule 2's "
+            "fallback where no agency rating is current), *Oxford CREDR*, *Analyst entry*, or "
+            "*Political stability alone* where nothing rates the sovereign at all\n"
+            "- **Political stability** \N{EM DASH} the World Bank governance score, 0\N{EN DASH}100\n"
             "- **Sovereign** \N{EM DASH} ROUNDDOWN of the average of the rating band and political "
-            "stability; political stability alone where no rating exists\n"
+            "stability\n\n"
+            "**External & currency**\n\n"
+            "- **Reserve cover (mo)**, **Cover basis**, **Cover as of** \N{EM DASH} months of "
+            f"import cover, RESOLVED: Oxford's latest *measured* figure if no more than "
+            f"{_reserves_gate_text()} old, else the newest fallback within that window (FRED, "
+            "calculated, World Bank), else the newest out-of-date figure, flagged. The basis says "
+            "which, and the date says how recent \N{EM DASH} it varies from this quarter to years "
+            "old\n"
+            f"- **Worst {DEPRECIATION_WINDOW_MONTHS}m depreciation %** and "
+            f"**{_dep36_months()}m depreciation %** \N{EM DASH} share of value lost against the "
+            f"USD on month-end rates\n"
+            "- **Currency** \N{EM DASH} the rounded-down average of those two depreciation scores "
+            "(one alone where the other cannot be measured); volatility is shown on the profile, "
+            "not scored\n"
             "- **External & currency** \N{EM DASH} ROUNDDOWN of the average of reserve cover and "
-            "the currency score\n"
-            "- **Convertibility & transfer** \N{EM DASH} the repatriation risk assessment's score, or a "
-            "later analyst judgement on the written rubric\n"
-            "- **Regulatory** \N{EM DASH} ROUNDDOWN of the average of regulatory quality and rule of law\n"
-            "- **Expropriation** \N{EM DASH} officer-confirmed Y/N flag; a Y without a recorded "
-            "precedent is not valid and does not cap\n"
-            "- **Missing** \N{EM DASH} the dimension that has no value, which is why there is no composite\n"
-            "- **Needs attention** \N{EM DASH} per indicator, the same two states the filters above offer. "
-            "*Needs review*: a fallback or out-of-date reserves basis, a sovereign on the IMF DSA or an "
-            "out-of-date rating, a currency measured on one limb of two, a floor convertibility score. "
-            "*Needs input*: no figure at all\n"
-            "- **Reserves (mo)** \N{EM DASH} months of import cover, RESOLVED: Oxford's latest *measured* figure "
-            f"if no more than {_reserves_gate_text()} old, else the NEWEST fallback within that window (FRED, "
-            "calculated from reported reserves and goods imports, World Bank), else the newest out-of-date "
-            "figure, flagged. Projections are never used\n"
-            "- **Reserves as of** \N{EM DASH} which month that figure is from. It varies by country, so a stale "
-            "reading is visible rather than implied. Oxford publishes this series quarterly or annually "
-            "depending on the market and repeats the value across months, so consecutive months often carry "
-            "the same number\n"
-            "- **Reserves status** \N{EM DASH} ✓ Oxford (primary) \N{MIDDLE DOT} ✓ Analyst (an entry newer than any "
-            "source) \N{MIDDLE DOT} ⚠ Fallback: source (a different basis, review) \N{MIDDLE DOT} ⚠ Out of date: source "
-            "(last resort, indicative only) \N{MIDDLE DOT} ✎ Input needed (no figure from any source)\n"
-            f"- **Currency score** \N{EM DASH} the rounded-down average of the worst "
-            f"{DEPRECIATION_WINDOW_MONTHS}-month depreciation score and the cumulative "
-            f"{_dep36_months()}-month depreciation score (one alone where the other cannot be "
-            f"measured); volatility is shown, not scored\n"
-            "- **Indicators held** \N{EM DASH} how many of the collected indicators this market has at all. "
-            "Coverage varies enormously across the register, and that is real information about how much "
-            "any one figure can carry\n"
+            "currency\n\n"
+            "**Convertibility & transfer**\n\n"
+            "- the repatriation risk assessment's score, or a later analyst judgement. The three "
+            "question scores and their evidence are on the country profile\n\n"
+            "**Regulatory**\n\n"
+            "- **Regulatory quality** and **Rule of law** \N{EM DASH} World Bank governance "
+            "scores, 0\N{EN DASH}100\n"
+            "- **Regulatory** \N{EM DASH} ROUNDDOWN of their average\n\n"
+            "**Needs attention** \N{EM DASH} per indicator, the same two states the worklist "
+            "filters offer. *Needs review*: a fallback or out-of-date reserves basis, a sovereign "
+            "on the IMF DSA or an out-of-date rating, a currency measured on one limb of two, a "
+            "floor convertibility score. *Needs input*: no figure at all."
         )
 
     # ---- Indicators by source ------------------------------------------
@@ -1957,7 +2078,11 @@ if page == "All Countries":
                 "dep3_bands": _band_table_markdown(_bands_for("FX_DEPRECIATION_3M"), "%"),
                 "dep36_bands": _band_table_markdown(_bands_for("FX_DEPRECIATION_36M"), "%"),
                 "unit_break_factor": f"{UNIT_BREAK_FACTOR:g}",
-                "vol_years": _window_label(vol_days),
+                # The volatility window, read from the seed here rather than
+            # borrowed from the register table's own variables - that is
+            # what broke when the volatility computation moved into its
+            # own cached function.
+            "vol_years": _window_label(_volatility_window_days()),
                 "wgi_bands": _band_table_markdown(_bands_for("WGI_GOVERNANCE_SCORE")),
                 "exprop_years": f"{_exp_years_reg} years",
                 "cap": EXPROPRIATION_CAP,
@@ -5225,11 +5350,21 @@ elif page == "Data Ingestion Audit":
                         datetime.date.today(), selected_methodology, conn=_conn)
                     _gathered = gather_operating_reference(_conn)
                     _quarter = record_quarter(_conn, selected_methodology, _gathered)
+                    # A refresh can BACKFILL: a source that starts publishing a
+                    # finer series adds points dated inside quarters already
+                    # recorded. The history is a reconstruction from dated data, so
+                    # every quarter in the window is recomputed rather than left
+                    # describing data the register no longer holds.
+                    _rebuilt = ensure_history(_conn, selected_methodology,
+                                              rebuild=True)
                 finally:
                     _conn.close()
                 _operating_reference_all.clear()
                 _by_source_all.clear()
                 _quarterly_trends.clear()
+                _reserves_resolutions.clear()
+                _fx_volatility_all.clear()
+                run_query.clear()
 
                 _failed = [r for r in _results if r["Result"] != "SUCCESS"]
                 _rows_added = sum(r["New rows"] for r in _results)
@@ -5245,8 +5380,8 @@ elif page == "Data Ingestion Audit":
                 st.info(
                     f"Recalculated: **{len(_engine['stored'])}** markets scored, "
                     f"**{len(_engine['incomplete'])}** incomplete, recorded against "
-                    f"**{_quarter}**. The register and every profile now show these "
-                    "figures.")
+                    f"**{_quarter}**, and {len(_rebuilt)} quarter(s) of history "
+                    f"rebuilt from the data as it now stands.")
                 st.dataframe(pd.DataFrame(_results), width="stretch", hide_index=True)
                 st.caption(
                     "A failure here is also a row in the run log below, with its "

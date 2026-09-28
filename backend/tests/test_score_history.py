@@ -179,3 +179,27 @@ def test_a_new_quarter_is_added_the_first_time_the_register_runs_inside_it(seede
     assert ensure_history(seeded_db, VERSION, datetime.date(2026, 12, 31)) == []
     # One day later is a new quarter, and it is added.
     assert ensure_history(seeded_db, VERSION, datetime.date(2027, 1, 1)) == ["2027Q1"]
+
+
+def test_a_rebuild_recomputes_closed_quarters_a_plain_call_does_not(seeded_db):
+    """A source that starts publishing a finer series BACKFILLS: it adds points
+    dated inside quarters already recorded. Normal runs leave a closed quarter
+    alone; an ingestion asks for the rebuild, because the history is a
+    reconstruction from dated data and has to follow it [2026-09-28]."""
+    ensure_history(seeded_db, VERSION, TODAY)
+    with seeded_db.cursor() as cur:
+        cur.execute("UPDATE quarterly_scores SET composite = 9.9 WHERE quarter = '2026Q1';")
+    seeded_db.commit()
+
+    # A plain call sees every quarter present and changes nothing.
+    assert ensure_history(seeded_db, VERSION, TODAY) == []
+    with seeded_db.cursor() as cur:
+        cur.execute("SELECT composite FROM quarterly_scores WHERE quarter='2026Q1' LIMIT 1;")
+        assert cur.fetchone()[0] == 9.9
+
+    # A rebuild recomputes them all.
+    assert ensure_history(seeded_db, VERSION, TODAY, rebuild=True) == \
+        ["2025Q4", "2026Q1", "2026Q2", "2026Q3"]
+    with seeded_db.cursor() as cur:
+        cur.execute("SELECT composite FROM quarterly_scores WHERE quarter='2026Q1' LIMIT 1;")
+        assert cur.fetchone()[0] is None          # the seed alone scores nothing

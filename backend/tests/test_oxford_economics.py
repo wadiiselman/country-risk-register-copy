@@ -475,6 +475,83 @@ def test_on_a_tie_the_coarsest_wins():
     assert ing.pick_frequency(replies, ["MONTHLY", "QUARTERLY", "ANNUAL"]) == "ANNUAL"
 
 
+def test_a_finer_series_that_really_moves_beats_the_coarser_one_on_a_tie():
+    """The tie-break is not "coarsest" but "coarsest of those that say the
+    same amount" [user, 2026-09-29].
+
+    Egypt's exchange-rate risk is the live case: Oxford's quarterly series moves
+    almost every quarter from 2020Q1 through the devaluations to 2024Q4, where
+    the annual series shows one point a year. Both end on 2024-12-31, so the old
+    rule stored the annual one and the register lost every move inside a year
+    without gaining a day of recency.
+    """
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "QUARTERLY": entry(quarterly={"20243": 4.1, "20244": 4.1, "20251": 4.1,
+                                      "20252": 4.3, "20253": 4.5, "20254": 4.6},
+                           end_year=2025, end_quarter=4),
+        "ANNUAL": entry(annual={"2024": 4.1, "2025": 4.6}, end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["QUARTERLY", "ANNUAL"]) == "QUARTERLY"
+
+
+def test_an_up_sampled_series_does_not_count_as_moving_more():
+    """The same annual figures asked for quarterly: four copies of each, so the
+    series takes exactly as many steps and the coarser one still wins. This is
+    what stops the new rule from undoing the old one."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "QUARTERLY": entry(quarterly={"20241": 4.1, "20242": 4.1, "20243": 4.1,
+                                      "20244": 4.1, "20251": 4.6, "20252": 4.6,
+                                      "20253": 4.6, "20254": 4.6},
+                           end_year=2025, end_quarter=4),
+        "ANNUAL": entry(annual={"2024": 4.1, "2025": 4.6}, end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["QUARTERLY", "ANNUAL"]) == "ANNUAL"
+
+
+def test_recency_still_beats_resolution():
+    """A fresher series wins even if it moves less - the first rule is the
+    point of the whole mechanism."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "QUARTERLY": entry(quarterly={"20251": 4.0, "20252": 4.0, "20253": 4.0,
+                                      "20254": 4.0, "20261": 4.0, "20262": 4.0},
+                           end_year=2026, end_quarter=2),
+        "ANNUAL": entry(annual={"2023": 3.0, "2024": 4.1, "2025": 4.6},
+                        end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["QUARTERLY", "ANNUAL"]) == "QUARTERLY"
+
+
+def test_steps_counts_moves_not_distinct_values():
+    """A value that falls and returns has moved twice, not once."""
+    ing = OxfordEconomicsIngestor()
+    there_and_back = entry(annual={"2022": 4.0, "2023": 3.0, "2024": 4.0},
+                           end_year=2024, end_quarter=4)
+    assert ing.steps(there_and_back, "ANNUAL") == 2
+    flat = entry(annual={"2022": 4.0, "2023": 4.0, "2024": 4.0},
+                 end_year=2024, end_quarter=4)
+    assert ing.steps(flat, "ANNUAL") == 0
+
+
+def test_a_projection_does_not_count_towards_resolution():
+    """Oxford's forecast tail moves; it must not decide which series is kept."""
+    ing = OxfordEconomicsIngestor()
+    e = entry(annual={"2024": 4.0, "2025": 4.0, "2026": 5.0, "2027": 6.0},
+              end_year=2025, end_quarter=4)
+    assert ing.steps(e, "ANNUAL") == 0
+
+
+def test_the_stored_row_carries_the_resolution_it_was_read_at():
+    """So the page can state it instead of counting points to guess."""
+    ing = OxfordEconomicsIngestor()
+    observations, _ = ing.parse_country(
+        entry(quarterly={"20251": 4.0, "20252": 4.1}, end_year=2025, end_quarter=4),
+        "QUARTERLY")
+    assert {o["frequency"] for o in observations} == {"Quarterly"}
+
+
 def test_a_coarser_frequency_can_be_the_fresher_one():
     """Botswana and Mozambique: their monthly reserve series stops before their
     annual one does."""
@@ -507,3 +584,48 @@ def test_newest_measured_ignores_a_period_that_has_not_ended():
     ing = OxfordEconomicsIngestor()
     e = entry(annual={"2025": 4.0, "2026": 4.2}, end_year=2026, end_quarter=4)
     assert ing.newest_measured(e, "ANNUAL") == "2025-12-31"
+
+
+# ---- a new quarter, when it arrives -------------------------------------
+#
+# [user, 2026-09-29] "when a new quarter value is available does the ingestor
+# extract it automatically? for example the value of Q3 of 2026 is available,
+# then this value is taken into consideration where relevant and applicable?"
+#
+# Yes, on the next ingestion run, and these pin the two halves of why: the
+# request asks every frequency every time, so nothing has to be reconfigured
+# when a series starts publishing further; and what counts as MEASURED follows
+# Oxford's own historical-end marker - tightened by the calendar, so a quarter
+# that has not finished is never measured however the source labels it.
+
+def test_a_new_quarter_is_measured_as_soon_as_oxford_marks_it_historical():
+    """The same payload, one quarter further along its historical end. Nothing
+    else changes - no seed edit, no code change."""
+    ing = OxfordEconomicsIngestor()
+    series = {"20251": 5.4, "20252": 5.5, "20253": 5.6, "20254": 5.6,
+              "20261": 5.6, "20262": 5.7}
+    was = entry(quarterly=series, end_year=2026, end_quarter=1)
+    now = entry(quarterly=series, end_year=2026, end_quarter=2)
+    assert ing.newest_measured(was, "QUARTERLY") == "2026-03-31"
+    assert ing.newest_measured(now, "QUARTERLY") == "2026-06-30"
+
+
+def test_the_new_quarter_wins_the_frequency_choice_by_itself():
+    """A market whose annual series stops in December and whose quarterly one
+    has just published June must switch to quarterly on its own."""
+    ing = OxfordEconomicsIngestor()
+    replies = {
+        "QUARTERLY": entry(quarterly={"20254": 5.6, "20261": 5.6, "20262": 5.7},
+                           end_year=2026, end_quarter=2),
+        "ANNUAL": entry(annual={"2024": 5.4, "2025": 5.6}, end_year=2025, end_quarter=4),
+    }
+    assert ing.pick_frequency(replies, ["QUARTERLY", "ANNUAL"]) == "QUARTERLY"
+
+
+def test_a_quarter_that_has_not_ENDED_is_not_measured_whatever_oxford_says():
+    """The calendar overrules the source. Oxford marks a quarter historical
+    before it closes; the register does not call a period measured until it
+    has actually happened, so Q3 becomes an actual on 1 October, not before."""
+    ing = OxfordEconomicsIngestor()
+    far_future = entry(quarterly={"20304": 9.9}, end_year=2030, end_quarter=4)
+    assert ing.newest_measured(far_future, "QUARTERLY") is None

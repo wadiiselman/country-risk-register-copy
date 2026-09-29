@@ -870,14 +870,33 @@ ON CONFLICT (agency_scale, rating) DO UPDATE SET
 -- Verified against observed S&P ratings: Ethiopia CREDR 1.00 at S&P SD,
 -- Burkina Faso 4.00 at CCC+, Mauritius 11.00 at BBB-.
 --
--- REPLACES an earlier epre_score column built from Oxford's published
--- "Sovereign Credit Rating (CREDR_EPRE)" glossary table. That table does not
--- describe the CREDR_EPRE series this subscription returns - it converted
--- Ethiopia, in selective default, to "BB+/BB", and every one of the 27 to a
--- rating better than the agencies assign. See SPEC.md. A database seeded
--- before this change keeps a now-unused epre_score column, which
--- db/bootstrap.py reports rather than drops.
+-- It REPLACED epre_score as the scale that SCORES a sovereign: epre_score is
+-- built from Oxford's published "Sovereign Credit Rating (CREDR_EPRE)"
+-- glossary table, and that table does not describe the CREDR_EPRE series this
+-- subscription returns - it converts Ethiopia, in selective default, to
+-- "BB+/BB", and every market to a rating better than the agencies assign. See
+-- SPEC.md. EPRE is never scored.
 UPDATE sovereign_rating_scale SET credr_score = MAX(1, notch - 2);
+
+-- Oxford EPRE scale (indicator CREDR_EPRE, 1-10, 1 = LOWEST risk - the
+-- opposite direction to credr_score above, over a different range).
+--
+-- STILL SEEDED, because the column is still read: the dashboard DISPLAYS what
+-- Oxford's own table would call each EPRE figure ("3.8/10 -> A-/BBB+"), beside
+-- the agency ratings, which is what makes that table's optimism visible on
+-- screen. backend/scoring/epre.py reads the bounds and the bands from here and
+-- REFUSES to convert when the column is empty, so a database seeded without
+-- this line takes the All Countries page down with it.
+--
+-- DERIVED FROM notch, not transcribed. Oxford's table walks the agency scale
+-- in PAIRS from the top - AAA/AA+ = 1, AA/AA- = 2 ... CCC+/CCC = 9 - and
+-- collapses CCC- and everything below it into 10:
+--
+--     epre_score = MIN(10, CEIL((23 - notch) / 2))
+--
+-- written with SQLite's integer division, where (n + 1) / 2 is CEIL(n / 2).
+-- Reproduces all 45 rows of the scale exactly.
+UPDATE sovereign_rating_scale SET epre_score = MIN(10, (24 - notch) / 2);
 
 -- 7b. FX volatility bands (Option B: annualised stdev of monthly returns)
 --

@@ -87,3 +87,62 @@ def test_no_typed_facts_in_user_visible_text(pattern, why):
         + "\n\nThis goes stale silently. Read the figure from the database, "
           "or word the sentence without it."
     )
+
+
+# ---------------------------------------------------------------------------
+# A caption must not explain a column the table does not have.
+#
+# Raised 2026-09-29: the register table was reorganised around the scoring
+# inputs and two columns were renamed with it - "Reserves (mo)" became
+# "Reserve cover (mo)", "Reserves status" became "Cover basis" - while the
+# caption underneath went on explaining the old names. It also still told the
+# reader that **Missing** names a market with no composite, three weeks after
+# that label stopped existing anywhere.
+#
+# Same failure as a typed count, one step removed: the sentence is about the
+# screen rather than about the data, and the screen moved. The names are
+# READABLE - they are the keys the table is built from - so they are checked
+# rather than trusted.
+
+_BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
+_REGISTER_CAPTION = "Click a row to open that country's profile."
+
+
+def _app_source() -> str:
+    return APP.read_text(encoding="utf-8")
+
+
+def _register_columns(source: str) -> set:
+    """The column names the register table is built from.
+
+    Read off the dict literal that builds it, f-string keys included: a
+    caption may legitimately name a column whose label carries a window
+    length, and the placeholder is what makes that label dynamic.
+    """
+    start = source.index("display_df = pd.DataFrame({")
+    end = source.index("})", start)
+    return set(re.findall(r'^\s+f?"([^"]+)":', source[start:end], re.M))
+
+
+def _expander_titles(source: str) -> set:
+    return set(re.findall(r'st\.expander\(\s*f?"([^"\n]+)', source))
+
+
+def test_the_register_caption_only_names_columns_that_exist():
+    source = _app_source()
+    start = source.index(_REGISTER_CAPTION)
+    caption = source[start:source.index(")", source.index("below.\"", start))]
+
+    columns = _register_columns(source)
+    panels = _expander_titles(source)
+    unknown = [
+        name for name in _BOLD.findall(caption)
+        if name not in columns
+        and not any(title.startswith(name) for title in panels)
+    ]
+    assert not unknown, (
+        f"The register caption explains {unknown}, which is neither a column of "
+        "the table above it nor a panel below it.\n\n"
+        "A renamed column leaves the sentence pointing at nothing, and the "
+        "reader looks for a column that is not there."
+    )

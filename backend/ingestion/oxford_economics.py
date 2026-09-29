@@ -329,6 +329,12 @@ class OxfordEconomicsIngestor(BaseIngestor):
                 "value": float(value) * value_scale,
                 "source_vintage": vintage,
                 "is_forecast": int(self.is_forecast(period_key, metadata, frequency)),
+                # The resolution this market's series was READ at, stored on the
+                # row. pick_frequency chooses it per market, so it cannot be
+                # inferred from the mapping, and counting points per year to
+                # guess it would read an annual series with one measured year
+                # as anything at all. The page states it beside the figure.
+                "frequency": frequency.capitalize(),
             })
         return observations, metadata
 
@@ -386,23 +392,57 @@ class OxfordEconomicsIngestor(BaseIngestor):
                     and not is_future_period(str(o["as_of_date"])[:10])]
         return max(measured) if measured else None
 
+    def steps(self, entry: Dict[str, Any], frequency: str) -> int:
+        """How many times the MEASURED series changes value.
+
+        The test for whether a finer series is real or up-sampled. Oxford
+        repeats a period's figure across its sub-periods, so an annual figure
+        asked for monthly comes back twelve times with the same value and takes
+        exactly as many steps as the annual series does. A series that genuinely
+        moves within the year takes more.
+
+        Counted on consecutive pairs rather than on distinct values, so a rating
+        that falls and recovers to where it began still counts as two moves.
+        """
+        observations, _metadata = self.parse_country(entry, frequency)
+        measured = [o["value"] for o in observations
+                    if not o.get("is_forecast")
+                    and not is_future_period(str(o["as_of_date"])[:10])]
+        return sum(1 for i in range(1, len(measured))
+                   if measured[i] != measured[i - 1])
+
     def pick_frequency(self, by_frequency: Dict[str, Dict[str, Any]],
                        order: Sequence[str]) -> Optional[str]:
         """Which frequency to keep for ONE market, given each one's entry.
 
-        THE FRESHEST WINS, and on a tie the COARSEST does [user, 2026-09-28:
-        "I need always the most recent data"]. Frequency is a property of the
-        market's series, not of the indicator: Oxford publishes South Africa's
-        sovereign risk monthly to 2026-06 and Chad's annually to 2024, and
-        asking one frequency for everyone either loses markets or loses months.
+        Three tests in order [user, 2026-09-28/29: "I always need the most
+        recent quarters for all indicators, and the actual ones not
+        projections"]. Frequency is a property of the market's series, not of
+        the indicator: Oxford publishes South Africa's sovereign risk monthly to
+        2026-06 and Chad's annually to 2024, and asking one frequency for
+        everyone either loses markets or loses months.
 
-        Coarsest on a tie because Oxford UP-SAMPLES: where it has only an annual
-        figure it repeats that figure across the months, so taking the monthly
-        series there would store twelve copies of one number and draw a staircase
-        that reads as data. The finer series is kept only when it genuinely
-        reaches further.
+          1. THE FRESHEST MEASURED PERIOD WINS. Recency is the whole point.
+          2. Then the series that MOVES MOST (`steps`). Two frequencies can end
+             on the same date and say different amounts about how the value got
+             there. Egypt's exchange-rate risk is the case: the quarterly series
+             moves almost every quarter from 2020Q1 through the devaluations to
+             2024Q4, where the annual series shows one point a year and both end
+             on 2024-12-31. Taking the coarser one there discards real
+             resolution without gaining a day of recency.
+          3. Then the COARSEST, which is what strips up-sampling. Where Oxford
+             holds only an annual figure it repeats it across the months, so the
+             monthly series ends on the same date with the same number of moves
+             - and storing it would keep twelve copies of one number and draw a
+             staircase that reads as data.
+
+        Test 2 was added on 2026-09-29 and is deliberately narrow: across the
+        whole register it moves ONE series, because where Oxford's finer series
+        reaches further rule 1 had already taken it, and where it does not move
+        more the coarser one is the right answer. The register is not more
+        recent for it - it is more detailed in the one place detail existed.
         """
-        best_frequency, best_end = None, None
+        best_frequency, best_key = None, None
         for frequency in order:                      # finest first
             entry = by_frequency.get(frequency)
             if entry is None:
@@ -410,10 +450,11 @@ class OxfordEconomicsIngestor(BaseIngestor):
             end = self.newest_measured(entry, frequency)
             if end is None:
                 continue
-            # >= and not >: the chain runs finest to coarsest, so an equal
-            # reach lets the COARSER one take it - which is the tie-break.
-            if best_end is None or end >= best_end:
-                best_frequency, best_end = frequency, end
+            # >= and not >: the chain runs finest to coarsest, so a series that
+            # ties on BOTH reach and resolution lets the COARSER one take it.
+            key = (end, self.steps(entry, frequency))
+            if best_key is None or key >= best_key:
+                best_frequency, best_key = frequency, key
         return best_frequency
 
     def _post(self, mapping: Dict[str, Any], countries: List[str],

@@ -726,6 +726,7 @@ def _dimension_cards(inputs):
 
 
 
+@st.dialog("Edit indicator value")
 def _edit_indicator_dialog(country_code, indicator_code, indicator_name):
     """A modal for correcting one indicator, or filling a gap in it.
 
@@ -739,6 +740,12 @@ def _edit_indicator_dialog(country_code, indicator_code, indicator_name):
     the past corrects that period only and a later source value will
     supersede it.
     """
+    # MEASURED only. What is being replaced is what the register ASSERTS, and
+    # the register does not assert a projection: Oxford publishes Algeria's
+    # reserve cover out to December 2026, and the newest row by date was that
+    # forecast while the section above the button scored the measured March
+    # figure. The analyst then saw one number on the card and a different one
+    # in the box offering to change it.
     current = run_query(
         """
         SELECT v.effective_value, v.as_of_date, v.source_type,
@@ -750,14 +757,30 @@ def _edit_indicator_dialog(country_code, indicator_code, indicator_name):
                ON sim.id = qo.source_indicator_mapping_id
         LEFT JOIN data_sources ds ON ds.code = sim.source_code
         WHERE v.country_code = ? AND v.indicator_code = ?
+          AND COALESCE(qo.is_forecast, 0) = 0
         ORDER BY v.as_of_date DESC LIMIT 1;
+        """,
+        (country_code, indicator_code),
+    )
+    # An analyst value carries no is_forecast, so the filter above never hides
+    # one; only a source projection is set aside, and it is still named, since
+    # "nothing held" and "nothing measured yet" are different statements.
+    projected = run_query(
+        """
+        SELECT qo.as_of_date, qo.value
+        FROM v_latest_quantitative_observations qo
+        JOIN source_indicator_mappings sim
+          ON sim.id = qo.source_indicator_mapping_id
+        WHERE qo.country_code = ? AND sim.indicator_code = ?
+          AND qo.is_forecast = 1
+        ORDER BY qo.as_of_date DESC LIMIT 1;
         """,
         (country_code, indicator_code),
     )
 
     st.markdown(f"**{indicator_name}**")
     if current.empty:
-        st.caption("No value held \u2014 this will create one.")
+        st.caption("No measured value held \u2014 this will create one.")
         prior_value = None
     else:
         row = current.iloc[0]
@@ -767,6 +790,10 @@ def _edit_indicator_dialog(country_code, indicator_code, indicator_name):
             "OVERRIDE": "analyst override"}.get(row["source_type"], "\u2014")
         st.caption(f"Currently **{prior_value}** as of {row['as_of_date']} "
                    f"\u00b7 from {origin}")
+    if not projected.empty:
+        _p = projected.iloc[0]
+        st.caption(f"The source also publishes **{_p['value']}** for "
+                   f"{_p['as_of_date']}, which is a projection and is not scored.")
 
     # A rating is chosen, never typed: see _allowed_values.
     choices = _allowed_values(indicator_code)
@@ -873,6 +900,43 @@ def _edit_button(indicator_code, indicator_name, key_suffix=""):
     """
     if st.button("\N{PENCIL} Edit", key=f"edit_btn_{indicator_code}{key_suffix}"):
         _edit_indicator_dialog(selected_country_code, indicator_code, indicator_name)
+
+
+def _actuals_note(frame, labels=None, code_col="indicator_code"):
+    """Where each series' ACTUALS END, and at what resolution. Read, not typed.
+
+    [user, 2026-09-29: "you started projections from January 2026 ... you missed
+    two recent quarters that are present as actual data"]. They had not been
+    missed - the series on that chart end their measured span at 2025Q4, while
+    the sovereign risk score beside them runs to 2026Q2 - but nothing on the
+    page said so, and a dashed line leaving Dec 2025 for Dec 2026 is
+    indistinguishable from a register that is two quarters behind.
+
+    Oxford's historical end is PER SERIES and PER MARKET, and the resolution is
+    too (`pick_frequency`), so neither can be stated once for the section. Both
+    come off the rows being plotted.
+    """
+    if frame is None or frame.empty:
+        return None
+    labels = labels or {}
+    parts = []
+    for code, rows in (frame.groupby(code_col) if code_col in frame.columns
+                       else [(None, frame)]):
+        actual = rows[rows["is_forecast"] == 0]
+        if actual.empty:
+            parts.append(f"**{labels.get(code, code)}**: no measured value \N{EM DASH} "
+                         "everything held is a projection")
+            continue
+        last = actual.sort_values("as_of_date").iloc[-1]
+        # frequency is stored per row; older rows predate it, so it is stated
+        # only where the source recorded it.
+        resolution = last.get("frequency") if "frequency" in actual.columns else None
+        shape = f", {str(resolution).lower()}" if resolution else ""
+        tail = "" if len(rows) == len(actual) else ", projected after"
+        parts.append(f"**{labels.get(code, code)}**: actual to "
+                     f"{_period_of(last['as_of_date'])}{shape}{tail}")
+    return "Oxford publishes a different historical end per series \N{EM DASH} " \
+           + "; ".join(parts) + "."
 
 
 def _add_measured_and_forecast(fig, frame, name, color=None, x="as_of_date",
@@ -1845,15 +1909,15 @@ if page == "All Countries":
         st.caption(
             "Click a row to open that country's profile. **Composite** follows the Operating Reference: the "
             f"mean of the four dimensions rounded to one decimal, capped at {EXPROPRIATION_CAP} where a VALID "
-            "expropriation flag stands. A market missing any dimension has no composite, and **Missing** names it. "
+            "expropriation flag stands. A market missing any dimension has no composite at all. "
             "**Trend** reads the composite's own history by quarter and reports the most recent change; "
             "**Appetite tier** follows from the composite and that trend. **Needs attention** names any "
             "indicator that needs review (a value on a weaker basis) or input (no value at all). "
-            "**Reserves (mo)** is the RESOLVED months of cover: Oxford's latest *measured* figure where it is recent "
-            "enough, otherwise the newest fallback (FRED, calculated from reserves and imports, World Bank), "
-            "and an out-of-date figure only as a flagged last resort. **Reserves status** says which \u2014 a currency-union member "
-            "is marked as a national estimate with its union named, and \u270e marks a market waiting for an "
-            "analyst entry. Every source's own figure is in **Indicators by source** below."
+            "**Reserve cover (mo)** is the RESOLVED months of cover: Oxford's latest *measured* figure where it is "
+            "recent enough, otherwise the newest fallback (FRED, calculated from reserves and imports, World Bank), "
+            "and an out-of-date figure only as a flagged last resort. **Cover basis** says which \u2014 a currency-union "
+            "member is marked as a national estimate with its union named, and \u270e marks a market waiting for an "
+            "analyst entry. Every figure that does NOT feed a score is in **Indicators by source** below."
         )
 
     # ---- Column reference ----------------------------------------------
@@ -2650,7 +2714,7 @@ elif page == "Country Risk Profile":
         # like a rating.
         epre_hist_df = run_query(
             """
-            SELECT qo.value, qo.as_of_date, qo.is_forecast
+            SELECT qo.value, qo.as_of_date, qo.is_forecast, qo.frequency
             FROM v_latest_quantitative_observations qo
             JOIN source_indicator_mappings sim
               ON qo.source_indicator_mapping_id = sim.id
@@ -2812,6 +2876,10 @@ elif page == "Country Risk Profile":
         with c_right:
             if fig_epre is not None:
                 st.plotly_chart(fig_epre, width="stretch")
+                _epre_note = _actuals_note(
+                    epre_hist_df, {None: "Oxford sovereign risk"}, code_col="_none")
+                if _epre_note:
+                    st.caption(_epre_note)
             elif epre_value is None:
                 st.caption("Oxford publishes no EPRE score for this market.")
 
@@ -3517,7 +3585,8 @@ elif page == "Country Risk Profile":
         #   this register 1-5,  5 = LOWEST risk
         oxford_risk_df = run_query(
             """
-            SELECT sim.indicator_code, qo.value, qo.as_of_date, qo.is_forecast
+            SELECT sim.indicator_code, qo.value, qo.as_of_date, qo.is_forecast,
+                   qo.frequency
             FROM v_latest_quantitative_observations qo
             JOIN source_indicator_mappings sim
               ON qo.source_indicator_mapping_id = sim.id
@@ -3883,6 +3952,9 @@ elif page == "Country Risk Profile":
                         margin=CHART_MARGIN,
                     )
                     st.plotly_chart(fig_ox, width="stretch")
+                    _note = _actuals_note(oxford_risk_df, names)
+                    if _note:
+                        st.caption(_note)
             with o_side:
                 for code, label, scale_note in (
                         ("FX_RISK_EPRE", "Exchange rate risk (Oxford EPRE)",

@@ -55,7 +55,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from backend.db import get_db_connection
-from backend.ingestion.base import BaseIngestor
+from backend.ingestion.base import ratings_run_status, BaseIngestor
 
 SOURCE_CODE = "THEGLOBALECONOMY"
 BASE_URL = "https://www.theglobaleconomy.com"
@@ -311,6 +311,7 @@ class TheGlobalEconomyRatingsIngestor(BaseIngestor):
         raw_responses: List[str] = []
         inserted = 0
         failures = 0
+        parsed = 0
 
         try:
             countries = self.get_countries(conn)
@@ -337,6 +338,7 @@ class TheGlobalEconomyRatingsIngestor(BaseIngestor):
                     raw_responses.append(f"{iso} ({name}): {raw}")
 
                     if rows:
+                        parsed += 1
                         with conn.cursor() as cur:
                             for r in rows:
                                 cur.execute(
@@ -362,7 +364,11 @@ class TheGlobalEconomyRatingsIngestor(BaseIngestor):
 
             log = "\n".join(raw_responses) or "No responses retrieved."
             attempted = len(countries) - not_covered
-            status = "SUCCESS" if failures < max(attempted, 1) else "FAILED"
+            status, reason = ratings_run_status(
+                attempted, parsed, failures)
+            if reason:
+                log = reason + "\n\n" + log
+                print(reason)
             self.update_run(conn, run_id, status, log)
             print(f"Run {run_id}: inserted {inserted} rating rows from {attempted} "
                   f"of {len(countries)} markets ({not_covered} not covered by this "

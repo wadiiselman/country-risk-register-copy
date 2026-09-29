@@ -29,7 +29,7 @@ import requests
 from bs4 import BeautifulSoup
 
 from backend.db import get_db_connection
-from backend.ingestion.base import BaseIngestor
+from backend.ingestion.base import ratings_run_status, BaseIngestor
 
 SOURCE_CODE = "TRADING_ECONOMICS"
 BASE_URL = "https://tradingeconomics.com"
@@ -191,6 +191,7 @@ class TradingEconomicsRatingsIngestor(BaseIngestor):
         raw_responses: List[str] = []
         inserted = 0
         failures = 0
+        parsed = 0
 
         try:
             countries = self.get_countries(conn)
@@ -205,6 +206,7 @@ class TradingEconomicsRatingsIngestor(BaseIngestor):
                     raw_responses.append(f"{iso} ({name}): {raw}")
 
                     if rows:
+                        parsed += 1
                         with conn.cursor() as cur:
                             for r in rows:
                                 cur.execute(
@@ -229,7 +231,11 @@ class TradingEconomicsRatingsIngestor(BaseIngestor):
                     traceback.print_exc()
 
             log = "\n".join(raw_responses) or "No responses retrieved."
-            status = "SUCCESS" if failures < len(countries) else "FAILED"
+            status, reason = ratings_run_status(
+                len(countries), parsed, failures)
+            if reason:
+                log = reason + "\n\n" + log
+                print(reason)
             self.update_run(conn, run_id, status, log)
             print(f"Run {run_id}: inserted {inserted} rating rows across "
                   f"{len(countries)} countries ({failures} failed).")

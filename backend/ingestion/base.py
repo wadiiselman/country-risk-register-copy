@@ -192,3 +192,37 @@ class BaseIngestor(ABC):
         Must return (List of observations (dict: as_of_date, value, source_vintage), Raw String payload).
         """
         pass
+
+
+def ratings_run_status(attempted: int, parsed: int, failures: int):
+    """(status, reason) for a scraped RATINGS run.
+
+    [user, 2026-09-29: "is the scraping code ... dynamic and automated, meaning
+    that if certain values change in the future the data is extracted
+    correctly?"]
+
+    The scrapers locate their table by its HEADERS rather than its position, so
+    a column moving or a value changing is handled. What they could not handle
+    was the page changing shape entirely: every market would return "no ratings
+    table", which is a REAL state for an unrated sovereign, so the run counted
+    no failures, inserted nothing, and was recorded SUCCESS. The register would
+    then quietly stop learning about ratings, and the only visible symptom would
+    be scores ageing out months later.
+
+    So: a run in which NOT ONE market yielded a table has not succeeded. Fifty
+    sovereigns do not become unrated between two runs; a source that publishes
+    nothing at all has changed, and the run must say so while the previous
+    observations still stand.
+    """
+    if attempted <= 0:
+        return "FAILED", "no market was attempted"
+    if failures >= attempted:
+        return "FAILED", f"every market failed ({failures} of {attempted})"
+    if parsed <= 0:
+        return "FAILED", (
+            f"no ratings table was found for ANY of the {attempted} markets "
+            f"attempted. A sovereign with no table is a real state, but not all "
+            f"of them at once - the page layout or its headers have most likely "
+            f"changed. Nothing was written; the previous observations stand."
+        )
+    return "SUCCESS", ""

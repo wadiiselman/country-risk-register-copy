@@ -9,30 +9,43 @@ scored and nothing here writes to the register.
 
 HOW IT READS THE SITE
 ---------------------
-Two requests per indicator for the whole register, then one per market:
+One request per market per indicator: the market's own indicator page
+(<slug>/imports, <slug>/foreign-exchange-reserves). It carries two tables:
 
-  1. the all-countries LIST page (country-list/imports) gives every
-     market's latest and previous value, reference period and unit in one
-     request;
-  2. each market's own indicator page gives the one thing the list does
-     not: FREQUENCY. It cannot be inferred - Nigeria's latest is dated
+  1. "Related" - Last / Previous / Unit / Reference, one row per related
+     indicator. The row named by the mapping's `RelatedName` (seed data) is
+     this indicator's latest and previous value and its reference period;
+  2. the summary - Actual / Previous / ... / Unit / Frequency. FREQUENCY is
+     the one thing that cannot be inferred: Nigeria's latest is dated
      "Mar/26" and looks quarterly, and the page says Monthly. Frequency
      decides the previous period's date and whether a figure is divided by
      three, so it is read, never guessed.
 
-THREE THINGS FOUND IN THE LIVE PAGES, ALL HANDLED
--------------------------------------------------
-  * THE PLACEHOLDER IS LARGE. An unknown country's indicator page is now
-    ~100 KB with no tables, titled "20 Million Indicators for 196
+The two tables must agree on the latest value and the unit. If they do not,
+one of them changed shape and neither can be trusted blind.
+
+UNTIL 2026-12-12 the values came from the all-countries LIST pages
+(country-list/imports), all markets in one request. TradingEconomics rebuilt
+its site: those pages now ship no table in the HTML, and answer a browser
+engine with 403 "Access denied". That is a bot block and is deliberately not
+worked around. The per-country pages are still server-rendered and carry
+everything the list did, so they are what is read now.
+
+THINGS FOUND IN THE LIVE PAGES, ALL HANDLED
+-------------------------------------------
+  * THE PLACEHOLDER IS LARGE. An unknown country's indicator page is 100 KB
+    or more with no tables, titled "20 Million Indicators for 196
     Countries". A size check cannot tell it from a real page; the
-    indicator's own summary table (Actual / Previous / Unit / Frequency)
-    can, and its absence raises NotAnIndicatorPage. (The /rating pages still
-    serve a 2 KB "PAGE NOT FOUND", so the ratings scraper's size guard
-    still holds there.)
-  * SLUGS DIFFER BY PAGE TYPE. The list links Cote d'Ivoire as
-    /cote-d-ivoire/...; the ratings pages use ivory-coast. DR Congo is
-    listed under the NAME "Congo". So rows are matched by the link's slug,
-    against every slug a market is known by - never by name.
+    indicator's own tables can, and their absence raises
+    NotAnIndicatorPage, recorded as "not covered". A layout change would
+    look the same for EVERY market - which observation_run_status turns
+    into a FAILED run rather than a quiet success.
+  * SLUGS DIFFER BY PAGE TYPE. Cote d'Ivoire's indicator pages are
+    /cote-d-ivoire/...; its ratings page is ivory-coast. DR Congo is
+    /congo/. A market with an explicit slug is asked ONLY under that slug,
+    so a Congo-Brazzaville named "Congo" can never read DR Congo's page.
+  * THE REFERENCE FORMAT CHANGED with the redesign: "Oct 2026", formerly
+    "Oct/26". Both are read.
   * VALUES ARE STORED AS PUBLISHED, sign included. Guinea-Bissau's imports
     are -288 (a debit convention); the calculation refuses them, the
     scraper does not rewrite them.
@@ -46,7 +59,7 @@ import datetime
 import json
 import re
 import time
-from typing import Any, Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 from bs4 import BeautifulSoup
@@ -62,9 +75,10 @@ from backend.ingestion.trading_economics import (
 
 SOURCE_CODE = "TRADING_ECONOMICS_MACRO"
 
-# Slugs the LIST pages use that differ from the ratings pages' slugs.
-# Site routing, not methodology - so here, like SLUG_OVERRIDES.
-LIST_SLUG_ALIASES: Dict[str, Tuple[str, ...]] = {
+# Slugs the INDICATOR pages use that differ from the ratings pages' slugs.
+# Site routing, not methodology - so here, like SLUG_OVERRIDES. Tried before
+# the ratings slug.
+PAGE_SLUG_ALIASES: Dict[str, Tuple[str, ...]] = {
     "CIV": ("cote-d-ivoire",),
 }
 
@@ -95,69 +109,64 @@ def _slugify(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")
 
 
-def build_slug_map(markets: Iterable[Tuple[str, str]]) -> Dict[str, str]:
-    """{slug: iso} over every slug each market is known by.
+def candidate_slugs(iso: str, name: str) -> List[str]:
+    """The URL slugs to try for one market, in order.
 
-    Explicit slugs (the ratings scraper's overrides, the list-page aliases)
-    are claimed FIRST and are authoritative: they exist precisely because
-    the name-derived slug is wrong on this site. A name-derived slug that
-    collides with one already claimed for a DIFFERENT market is skipped -
-    a register naming Congo-Brazzaville "Congo" must not capture the
-    "congo" page, which is DR Congo's.
+    A market with an explicit slug (a page alias, or the ratings scraper's
+    override) is asked under those ONLY: they exist because the name-derived
+    slug is wrong on this site, and falling back to it is how a register
+    naming Congo-Brazzaville "Congo" would read DR Congo's /congo/ page.
     """
-    markets = list(markets)
-    out: Dict[str, str] = {}
-    for iso, _ in markets:
-        for slug in ((SLUG_OVERRIDES[iso],) if iso in SLUG_OVERRIDES else ()) \
-                + LIST_SLUG_ALIASES.get(iso, ()):
-            out[slug] = iso
-    for iso, name in markets:
-        slug = _slugify(name)
-        if slug and slug not in out:
-            out[slug] = iso
-    return out
+    explicit = list(PAGE_SLUG_ALIASES.get(iso, ()))
+    if iso in SLUG_OVERRIDES and SLUG_OVERRIDES[iso] not in explicit:
+        explicit.append(SLUG_OVERRIDES[iso])
+    if explicit:
+        return explicit
+    slug = _slugify(name)
+    return [slug] if slug else []
 
 
-def parse_list_page(html: str) -> Dict[str, Dict[str, Any]]:
-    """The all-countries list -> {slug: {name, last, previous, reference, unit}}.
+def _cells(tr) -> List[str]:
+    return [c.get_text(" ", strip=True) for c in tr.find_all(["th", "td"])]
 
-    The data table is found by shape - the table with the most rows whose
-    first cell links to a country page - not by position, so a banner table
-    added above it cannot shift what is read.
+
+def parse_related(html: str, related_name: str) -> Dict[str, Any]:
+    """The "Related" table's row for this indicator -> {last, previous, unit, reference}.
+
+    Found by the table's headers and the row's NAME, never by position: the
+    table lists the indicator beside its neighbours (Exports, Balance of
+    Trade) and their order is the site's to change.
     """
     soup = BeautifulSoup(html, "lxml")
-    best = None
     for table in soup.find_all("table"):
-        rows = [tr for tr in table.find_all("tr")
-                if len(tr.find_all("td")) >= 5 and tr.find("a", href=True)]
-        if best is None or len(rows) > len(best):
-            best = rows
-    if not best or len(best) < 10:
-        raise NotAnIndicatorPage("no country-list table on the page")
-
-    out: Dict[str, Dict[str, Any]] = {}
-    for tr in best:
-        tds = tr.find_all("td")
-        link = tds[0].find("a", href=True) or tr.find("a", href=True)
-        slug = link["href"].strip("/").split("/")[0].lower()
-        last = parse_number(tds[1].get_text(" ", strip=True))
-        if not slug or last is None:
+        trs = table.find_all("tr")
+        if not trs:
             continue
-        out[slug] = {
-            "name": tds[0].get_text(" ", strip=True),
-            "last": last,
-            "previous": parse_number(tds[2].get_text(" ", strip=True)),
-            "reference": tds[3].get_text(" ", strip=True),
-            "unit": tds[4].get_text(" ", strip=True),
-        }
-    return out
+        heads = _cells(trs[0])
+        if not {"Last", "Unit", "Reference"} <= set(heads):
+            continue
+        idx = {h: i for i, h in enumerate(heads) if h}
+        for tr in trs[1:]:
+            cells = _cells(tr)
+            if len(cells) <= max(idx.values()):
+                continue
+            if cells[0].strip().lower() != related_name.strip().lower():
+                continue
+            return {
+                "last": parse_number(cells[idx["Last"]]),
+                "previous": (parse_number(cells[idx["Previous"]])
+                             if "Previous" in idx else None),
+                "unit": cells[idx["Unit"]],
+                "reference": cells[idx["Reference"]],
+            }
+    raise NotAnIndicatorPage(f"no {related_name!r} row in a Related table")
 
 
 def parse_summary(html: str) -> Dict[str, Any]:
     """An indicator page's summary row -> {actual, previous, unit, frequency}.
 
     Found by its headers. Its absence is the placeholder test: an unknown
-    country's page is ~100 KB and table-free, so size proves nothing and the
+    country's page is large and table-free, so size proves nothing and the
     table proves everything.
     """
     soup = BeautifulSoup(html, "lxml")
@@ -179,23 +188,51 @@ def parse_summary(html: str) -> Dict[str, Any]:
     raise NotAnIndicatorPage("no indicator summary table on the page")
 
 
+def parse_indicator_page(html: str, related_name: str) -> Dict[str, Any]:
+    """Both tables, cross-checked -> {last, previous, unit, reference, frequency}.
+
+    The summary and the Related row describe the same figure. If they
+    disagree on the value or the unit, the page has changed shape and the
+    row is refused rather than half-trusted.
+    """
+    summary = parse_summary(html)
+    related = parse_related(html, related_name)
+    if related["unit"].strip().lower() != summary["unit"].strip().lower():
+        raise NotAnIndicatorPage(
+            f"unit mismatch: Related says {related['unit']!r}, summary says "
+            f"{summary['unit']!r}")
+    if related["last"] is None or related["last"] != summary["actual"]:
+        raise NotAnIndicatorPage(
+            f"value mismatch: Related says {related['last']}, summary says "
+            f"{summary['actual']}")
+    return {**related, "frequency": summary["frequency"]}
+
+
 def _month_end(year: int, month: int) -> str:
     return datetime.date(year, month, calendar.monthrange(year, month)[1]).isoformat()
 
 
 def period_end(reference: Any) -> Optional[str]:
-    """'Aug/26' -> '2026-08-31'. Leap-year correct; anything else -> None.
+    """'Oct 2026' or 'Aug/26' -> the month's last day. Leap-year correct.
 
-    The list's reference is the period's END month for every frequency - a
-    quarter reads "Mar/26" - so this alone dates the latest value. The
-    PREVIOUS value needs the frequency too; see previous_period_end.
+    The reference is the period's END month for every frequency - a quarter
+    reads "Mar 2026" - so this alone dates the latest value. The PREVIOUS
+    value needs the frequency too; see previous_period_end. "Oct 2026" is
+    the format since the 2026-12 redesign, "Aug/26" the one before it.
     """
     if not isinstance(reference, str):
         return None
-    m = re.fullmatch(r"\s*([A-Za-z]{3})/(\d{2})\s*", reference)
-    if not m or m.group(1).lower() not in _MONTHS:
+    m = re.fullmatch(r"\s*([A-Za-z]{3})\s+(\d{4})\s*", reference)
+    if m:
+        year = int(m.group(2))
+    else:
+        m = re.fullmatch(r"\s*([A-Za-z]{3})/(\d{2})\s*", reference)
+        if not m:
+            return None
+        year = 2000 + int(m.group(2))
+    if m.group(1).lower() not in _MONTHS:
         return None
-    return _month_end(2000 + int(m.group(2)), _MONTHS[m.group(1).lower()])
+    return _month_end(year, _MONTHS[m.group(1).lower()])
 
 
 def previous_period_end(end: str, frequency: Any) -> Optional[str]:
@@ -223,8 +260,7 @@ class TradingEconomicsMacroIngestor(BaseIngestor):
         self.session = requests.Session()
         self.session.headers.update({"User-Agent": USER_AGENT,
                                      "Accept-Language": "en-US,en;q=0.9"})
-        self._lists: Dict[str, Dict[str, Dict[str, Any]]] = {}
-        self._slugs: Optional[Dict[str, str]] = None
+        self._names: Optional[Dict[str, str]] = None
         self._first_request = True
         # Per mapping: iso -> outcome, printed as a coverage report at the end.
         self.outcomes: Dict[str, Dict[str, str]] = {}
@@ -250,62 +286,58 @@ class TradingEconomicsMacroIngestor(BaseIngestor):
                 time.sleep(2 ** attempt)
         raise last_exc or RuntimeError(f"GET {url} failed")
 
-    def _slug_map(self, conn=None) -> Dict[str, str]:
-        if self._slugs is None:
+    def _name(self, iso: str) -> str:
+        if self._names is None:
             from backend.db import get_db_connection
-            c = conn or get_db_connection()
+            c = get_db_connection()
             try:
                 with c.cursor() as cur:
                     cur.execute("SELECT iso_code, name FROM countries;")
-                    self._slugs = build_slug_map(cur.fetchall())
+                    self._names = dict(cur.fetchall())
             finally:
-                if conn is None:
-                    c.close()
-        return self._slugs
+                c.close()
+        return self._names.get(iso, iso)
 
     def fetch_and_parse(self, country_code: str,
                         mapping: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
         params = mapping.get("source_params") or "{}"
         params = json.loads(params) if isinstance(params, str) else params
         outcomes = self.outcomes.setdefault(mapping["indicator_code"], {})
+        path, related_name = params["IndicatorPath"], params["RelatedName"]
 
-        if mapping["id"] not in self._lists:
-            self._lists[mapping["id"]] = parse_list_page(self._get(params["ListPath"]))
-        listing = self._lists[mapping["id"]]
+        page, slug, why = None, None, "no slug"
+        for candidate in candidate_slugs(country_code, self._name(country_code)):
+            try:
+                page = parse_indicator_page(
+                    self._get(f"{candidate}/{path}"), related_name)
+                slug = candidate
+                break
+            except NotAnIndicatorPage as exc:
+                why = str(exc)
+        if page is None:
+            # The placeholder: this source does not publish the market. A
+            # fact, not an error - unless it happens for EVERY market, which
+            # observation_run_status reports as a FAILED run.
+            outcomes[country_code] = "not covered"
+            return [], f"{country_code}: no {path} page ({why})"
 
-        slugs = [s for s, iso in self._slug_map().items()
-                 if iso == country_code and s in listing]
-        if not slugs:
-            outcomes[country_code] = "not listed"
-            return [], f"{country_code}: not on {params['ListPath']}"
-        slug = slugs[0]
-        row = listing[slug]
-
-        summary = parse_summary(self._get(f"{slug}/{params['IndicatorPath']}"))
-        unit, freq = summary["unit"], summary["frequency"]
-        # The list and the page must agree on the unit. If they do not, one
-        # of them changed shape and neither can be trusted blind.
-        if unit.strip().lower() != row["unit"].strip().lower():
-            outcomes[country_code] = f"unit mismatch ({row['unit']} vs {unit})"
-            return [], (f"{country_code}: list says {row['unit']!r}, page says "
-                        f"{unit!r} - refused")
-
-        as_of = period_end(row["reference"])
+        unit, freq = page["unit"], page["frequency"]
+        as_of = period_end(page["reference"])
         if as_of is None:
-            outcomes[country_code] = f"unreadable period {row['reference']!r}"
-            return [], f"{country_code}: unreadable reference {row['reference']!r}"
+            outcomes[country_code] = f"unreadable period {page['reference']!r}"
+            return [], f"{country_code}: unreadable reference {page['reference']!r}"
 
         vintage = f"scraped {datetime.date.today().isoformat()}"
-        obs = [{"as_of_date": as_of, "value": row["last"], "unit": unit,
+        obs = [{"as_of_date": as_of, "value": page["last"], "unit": unit,
                 "frequency": freq, "source_vintage": vintage}]
         prev_date = previous_period_end(as_of, freq)
-        if row["previous"] is not None and prev_date:
-            obs.append({"as_of_date": prev_date, "value": row["previous"],
+        if page["previous"] is not None and prev_date:
+            obs.append({"as_of_date": prev_date, "value": page["previous"],
                         "unit": unit, "frequency": freq, "source_vintage": vintage})
 
-        outcomes[country_code] = f"ok {row['reference']} {freq} {unit}"
-        return obs, (f"{country_code} via /{slug}: {row['last']:,} {unit} "
-                     f"{freq} as of {as_of}; previous {row['previous']}")
+        outcomes[country_code] = f"ok {page['reference']} {freq} {unit}"
+        return obs, (f"{country_code} via /{slug}/{path}: {page['last']:,} {unit} "
+                     f"{freq} as of {as_of}; previous {page['previous']}")
 
     def run_sync(self):
         super().run_sync()
@@ -313,13 +345,13 @@ class TradingEconomicsMacroIngestor(BaseIngestor):
         # markets were read. Every register market appears in one bucket.
         for indicator, results in self.outcomes.items():
             ok = sorted(i for i, o in results.items() if o.startswith("ok"))
-            missing = sorted(i for i, o in results.items() if o == "not listed")
+            missing = sorted(i for i, o in results.items() if o == "not covered")
             other = {i: o for i, o in results.items()
-                     if not o.startswith("ok") and o != "not listed"}
-            print(f"\n{indicator}: {len(ok)} read, {len(missing)} not listed, "
+                     if not o.startswith("ok") and o != "not covered"}
+            print(f"\n{indicator}: {len(ok)} read, {len(missing)} not covered, "
                   f"{len(other)} refused")
             if missing:
-                print("   not listed:", ", ".join(missing))
+                print("   not covered:", ", ".join(missing))
             for iso, why in sorted(other.items()):
                 print(f"   refused {iso}: {why}")
 

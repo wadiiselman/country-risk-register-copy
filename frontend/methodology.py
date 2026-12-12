@@ -36,9 +36,13 @@ themselves rather than from any model of ours.
 
 An analyst rating dated on or after what stands replaces it.
 
-**Sources.** S&P, Moody's and Fitch as published, collected through TradingEconomics and
-TheGlobalEconomy; the agencies' own portals are not scraped, so a rating is only as current as
-those aggregators are. Oxford's CREDR and EPRE are **shown and never scored**: CREDR averages
+**Sources.** S&P, Moody's and Fitch as published, collected through TradingEconomics (S&P) and
+Wikipedia's dated, cited list of credit ratings (all three; CC BY-SA 4.0), and until December
+2026 TheGlobalEconomy, whose ratings stay on the record with their dates. The agencies' own
+portals are not scraped, so a rating is only as current as those sources are. Wikipedia can be
+edited by anyone: a rating with no date or off the agency's scale is refused, and one that
+would move a market further than a single action usually does is held for an analyst to
+confirm rather than scored. Oxford's CREDR and EPRE are **shown and never scored**: CREDR averages
 the three agencies where this methodology takes the weakest, and EPRE is Oxford's own risk
 product rather than a rating - it reads a sovereign in selective default as comfortably
 speculative-grade.
@@ -197,7 +201,7 @@ and the score the best case consistent with the evidence. Those markets are flag
 presented as measured: thin evidence is not the same as low risk.
 
 **A later analyst judgement wins.** A rubric judgement dated on or after the assessment replaces
-it, and both stay on the Change Log.
+it, and both stay in Old Edits.
 """,
 
     "Expropriation": """

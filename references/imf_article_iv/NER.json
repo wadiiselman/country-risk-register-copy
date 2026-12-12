@@ -1,0 +1,36 @@
+{
+ "iso": "NER",
+ "url": "https://www.imf.org/-/media/files/publications/cr/2026/english/1nerea2026001-source-pdf.pdf",
+ "pdf": "imf_pdfs/NER.pdf",
+ "pages": 136,
+ "report_no": "26/74",
+ "date": null,
+ "head": " © 2026 International Monetary Fund IMF Country Report No. 26/74 NIGER EIGHTH REVIEW UNDER THE EXTENDED CREDIT FACILITY ARRANGEMENT, FOURTH REVIEW UNDER THE RESILIENCE AND SUSTAINABILITY FACILITY, REQUESTS FOR AUGMENTATION OF THE EXTENDED CREDIT FACILITY ARRANGEMENT, WAIVER OF NONOBSERVANCE OF A PERFORMANCE CRITERION, AND MODIFICATION OF PERFORMANCE CRITERIA— PRESS RELEASE; STAFF REPORT; AND STATEMENT BY THE EXECUTIVE DIRECTOR FOR NIGER In the context of the Eighth Review Under the Extended Credit Facility Arrangement, Fourth Review Under the Resilience and Sustainability Facility, Requests fo",
+ "hits": [
+  {
+   "page": 20,
+   "tag": "transfer",
+   "text": "The liquidity shortage is the result of difficulties in repatriating export earnings, a decline in consumer deposits because of past sanctions, domestic government arrears, and a significant share of government securities in total banks assets which are being reprofiled."
+  },
+  {
+   "page": 75,
+   "tag": "transfer",
+   "text": "The decline in bank deposits following the economic sanctions imposed in the wake of the events of July 2023, compounded by difficulties in repatriating export earnings, and exposure to government securities continue to affect banking system liquidity."
+  },
+  {
+   "page": 88,
+   "tag": "restrictions",
+   "text": "The quarterly ceiling will be decreased pro tanto, up to a maximum of CFAF 30 billion. ***In addition to QPCs enumerated in this table, the Standard Continuous Performance Criteria will also apply: (i) Not to impose new or intensify existing restrictions on the making of payments and transfers for current international transactions; (ii) Not to introduce new or intensify existing multiple currency practices; (iii) Not to conclude bilateral payments agreement that are inconsistent with the IMF’s Articles of Agreement (Article III); and (iv) Not to impose new or intensify existing import restrictions for balance of payments reasons. 2 The ceiling on net domestic financing of the budget will be adjusted if the amount of disbursements of external budgetary assistance as defined in footnote 5 falls short of forecasts."
+  },
+  {
+   "page": 99,
+   "tag": "arrangement",
+   "text": "If the floating rate is linked to a reference rate different from that indicated by the six-month SOFR and EURIBOR rates, an additional spread reflecting the difference between the reference rate and the six-month SOFR rate will be included."
+  },
+  {
+   "page": 115,
+   "tag": "transfer",
+   "text": "After accounting for the non-interest current account deficit, net FDI, and endogenous debt dynamics, the remaining drivers of external debt dynamics—such as other components of the capital account, reserve accumulation, valuation adjustments, and price and exchange rate changes—are subsumed into the residual."
+  }
+ ]
+}

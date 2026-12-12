@@ -123,7 +123,23 @@ INSERT INTO data_sources (code, name, base_url) VALUES
 -- back to the 1990s. Ratings are month-precision ("5/2026"), stored as the
 -- first of the month. Scraped under the same terms as TradingEconomics:
 -- robots.txt allows it, the pages are server-rendered, use is local.
+-- DISCONTINUED 2026-12-12: every /credit_rating/ page, and the index, answers
+-- HTTP 410 Gone ("permanently removed ... it will not be coming back"). The
+-- ingestor was removed; this row stays because the 5,046 ratings it
+-- collected still reference it, and the audit trail records what ran.
 ('THEGLOBALECONOMY', 'TheGlobalEconomy sovereign credit ratings (S&P, Moody''s, Fitch)', 'https://www.theglobaleconomy.com'),
+-- WIKIPEDIA [2026-12-12] replaces THEGLOBALECONOMY as the feed of Fitch and
+-- Moody's: "List of countries by credit rating" through the MediaWiki API,
+-- which permits automated access. Every row is dated and cited (Fitch rows to
+-- Fitch's own press releases). Anyone can edit it, so the ingestor refuses
+-- undated and off-scale ratings and HOLDS an implausible jump for review -
+-- backend/ingestion/wikipedia_ratings.py. CC BY-SA 4.0, credited on screen.
+('WIKIPEDIA', 'Wikipedia - List of countries by credit rating (CC BY-SA 4.0)', 'https://en.wikipedia.org/wiki/List_of_countries_by_credit_rating'),
+-- SOURCE_LINK_CHECK [2026-12-12] is not a data source: it is the periodic check
+-- that the convertibility & transfer citations still exist and still say what
+-- is cited (backend/source_verification.py). A row here puts it on the audit
+-- page's Source health panel, so a check nobody has run for a quarter shows.
+('SOURCE_LINK_CHECK', 'Convertibility & transfer sources - link and content check', NULL),
 -- IMF_IL is the International Liquidity dataflow of the IMF SDMX 3.0 API -
 -- the IFS reserves section. Chosen over IRFCL, which was tried first and
 -- rejected: IRFCL is the SDDS reserve-template and only 7 of this
@@ -273,6 +289,36 @@ INSERT INTO indicator_definitions (code, name, category) VALUES
 ('REGULATORY_QUALITY_WGI', 'Regulatory Quality - WGI Governance Score (0-100, absolute)', 'Political'),
 ('RULE_OF_LAW_WGI', 'Rule of Law - WGI Governance Score (0-100, absolute)', 'Political'),
 ('POLITICAL_STABILITY_WGI', 'Political Stability - WGI Governance Score (0-100, absolute)', 'Political'),
+-- The other three WGI dimensions [2026-12-12, user]. The World Bank publishes six;
+-- the register scored three. Shown on the Governance tab, NOT scored: adding them
+-- to the composite moves every market and waits for the configuration panel.
+('VOICE_ACCOUNTABILITY_WGI', 'Voice and Accountability - WGI Governance Score (0-100, absolute)', 'Political'),
+('GOVERNMENT_EFFECTIVENESS_WGI', 'Government Effectiveness - WGI Governance Score (0-100, absolute)', 'Political'),
+('CONTROL_OF_CORRUPTION_WGI', 'Control of Corruption - WGI Governance Score (0-100, absolute)', 'Political'),
+-- How solid each WGI score is [2026-12-12]: the two ends of the World Bank's 90%
+-- confidence interval, and the number of sources behind the estimate. Category
+-- 'WGI detail' keeps them out of the dimension list. The World Bank calls a change
+-- over time significant only when the two intervals do not overlap (WGI 2026
+-- methodology, section 4), and a score resting on one or two sources is weaker
+-- evidence than one resting on ten. Codes are <DIMENSION>_WGI_LB / _UB / _SOURCES.
+('VOICE_ACCOUNTABILITY_WGI_LB', 'Voice and Accountability - WGI 90% interval, lower bound', 'WGI detail'),
+('VOICE_ACCOUNTABILITY_WGI_UB', 'Voice and Accountability - WGI 90% interval, upper bound', 'WGI detail'),
+('VOICE_ACCOUNTABILITY_WGI_SOURCES', 'Voice and Accountability - WGI number of sources', 'WGI detail'),
+('POLITICAL_STABILITY_WGI_LB', 'Political Stability - WGI 90% interval, lower bound', 'WGI detail'),
+('POLITICAL_STABILITY_WGI_UB', 'Political Stability - WGI 90% interval, upper bound', 'WGI detail'),
+('POLITICAL_STABILITY_WGI_SOURCES', 'Political Stability - WGI number of sources', 'WGI detail'),
+('GOVERNMENT_EFFECTIVENESS_WGI_LB', 'Government Effectiveness - WGI 90% interval, lower bound', 'WGI detail'),
+('GOVERNMENT_EFFECTIVENESS_WGI_UB', 'Government Effectiveness - WGI 90% interval, upper bound', 'WGI detail'),
+('GOVERNMENT_EFFECTIVENESS_WGI_SOURCES', 'Government Effectiveness - WGI number of sources', 'WGI detail'),
+('REGULATORY_QUALITY_WGI_LB', 'Regulatory Quality - WGI 90% interval, lower bound', 'WGI detail'),
+('REGULATORY_QUALITY_WGI_UB', 'Regulatory Quality - WGI 90% interval, upper bound', 'WGI detail'),
+('REGULATORY_QUALITY_WGI_SOURCES', 'Regulatory Quality - WGI number of sources', 'WGI detail'),
+('RULE_OF_LAW_WGI_LB', 'Rule of Law - WGI 90% interval, lower bound', 'WGI detail'),
+('RULE_OF_LAW_WGI_UB', 'Rule of Law - WGI 90% interval, upper bound', 'WGI detail'),
+('RULE_OF_LAW_WGI_SOURCES', 'Rule of Law - WGI number of sources', 'WGI detail'),
+('CONTROL_OF_CORRUPTION_WGI_LB', 'Control of Corruption - WGI 90% interval, lower bound', 'WGI detail'),
+('CONTROL_OF_CORRUPTION_WGI_UB', 'Control of Corruption - WGI 90% interval, upper bound', 'WGI detail'),
+('CONTROL_OF_CORRUPTION_WGI_SOURCES', 'Control of Corruption - WGI number of sources', 'WGI detail'),
 -- WGI_GOVERNANCE_SCORE [2026-09-17]: the one band table the Operating Reference
 -- uses three times - political stability, regulatory quality and rule of law -
 -- so there is one set of governance thresholds, not three. Applied to the
@@ -420,6 +466,27 @@ INSERT INTO source_indicator_mappings (source_code, indicator_code, source_indic
 ('WORLD_BANK_WGI', 'REGULATORY_QUALITY_WGI', 'GOV_WGI_RQ.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
 ('WORLD_BANK_WGI', 'RULE_OF_LAW_WGI', 'GOV_WGI_RL.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
 ('WORLD_BANK_WGI', 'POLITICAL_STABILITY_WGI', 'GOV_WGI_PV.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'VOICE_ACCOUNTABILITY_WGI', 'GOV_WGI_VA.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'GOVERNMENT_EFFECTIVENESS_WGI', 'GOV_WGI_GE.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'CONTROL_OF_CORRUPTION_WGI', 'GOV_WGI_CC.SC', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'VOICE_ACCOUNTABILITY_WGI_LB', 'GOV_WGI_VA.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'VOICE_ACCOUNTABILITY_WGI_UB', 'GOV_WGI_VA.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'VOICE_ACCOUNTABILITY_WGI_SOURCES', 'GOV_WGI_VA.SR', 'ANNUAL', 'count', NULL, 100),
+('WORLD_BANK_WGI', 'POLITICAL_STABILITY_WGI_LB', 'GOV_WGI_PV.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'POLITICAL_STABILITY_WGI_UB', 'GOV_WGI_PV.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'POLITICAL_STABILITY_WGI_SOURCES', 'GOV_WGI_PV.SR', 'ANNUAL', 'count', NULL, 100),
+('WORLD_BANK_WGI', 'GOVERNMENT_EFFECTIVENESS_WGI_LB', 'GOV_WGI_GE.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'GOVERNMENT_EFFECTIVENESS_WGI_UB', 'GOV_WGI_GE.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'GOVERNMENT_EFFECTIVENESS_WGI_SOURCES', 'GOV_WGI_GE.SR', 'ANNUAL', 'count', NULL, 100),
+('WORLD_BANK_WGI', 'REGULATORY_QUALITY_WGI_LB', 'GOV_WGI_RQ.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'REGULATORY_QUALITY_WGI_UB', 'GOV_WGI_RQ.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'REGULATORY_QUALITY_WGI_SOURCES', 'GOV_WGI_RQ.SR', 'ANNUAL', 'count', NULL, 100),
+('WORLD_BANK_WGI', 'RULE_OF_LAW_WGI_LB', 'GOV_WGI_RL.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'RULE_OF_LAW_WGI_UB', 'GOV_WGI_RL.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'RULE_OF_LAW_WGI_SOURCES', 'GOV_WGI_RL.SR', 'ANNUAL', 'count', NULL, 100),
+('WORLD_BANK_WGI', 'CONTROL_OF_CORRUPTION_WGI_LB', 'GOV_WGI_CC.SC_LB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'CONTROL_OF_CORRUPTION_WGI_UB', 'GOV_WGI_CC.SC_UB', 'ANNUAL', 'WGI_SCORE_0_100', NULL, 100),
+('WORLD_BANK_WGI', 'CONTROL_OF_CORRUPTION_WGI_SOURCES', 'GOV_WGI_CC.SR', 'ANNUAL', 'count', NULL, 100),
 ('OXFORD_ECONOMICS', 'RESERVES_MONTHS_IMPORT', 'RES$M', 'MONTHLY', 'Months',
  '{"DatabankCode": "WDMacro", "ProductTypeCode": "WMC", "MeasureCode": "L", "RegionCodeOverrides": {"COD": "ZAR"}}', 100),
 ('OXFORD_ECONOMICS', 'RESERVES_FX_USD', 'RES$', 'MONTHLY', 'USD_MN',
@@ -466,13 +533,15 @@ INSERT INTO source_indicator_mappings (source_code, indicator_code, source_indic
 ('IMF_DATAMAPPER', 'RESERVES_MONTHS_IMPORT_IMF', 'Reserves_M', 'ANNUAL', 'Months',
  '{"Dataset": "ARA"}', 100),
 -- TradingEconomics reserves / imports [2026-09-11]. source_indicator_code is the
--- site's own path segment; ListPath is the all-countries page read in one
--- request. Unit and frequency are 'AS_REPORTED' because they vary by market
--- and are stored per observation.
+-- site's own path segment. Unit and frequency are 'AS_REPORTED' because they
+-- vary by market and are stored per observation. RelatedName is the row that
+-- names this indicator in the page's "Related" table [2026-12-12: the
+-- all-countries ListPath pages stopped carrying data in the redesign, so each
+-- market's own page is read instead].
 ('TRADING_ECONOMICS_MACRO', 'RESERVES_FX_REPORTED', 'foreign-exchange-reserves', 'AS_REPORTED', 'AS_REPORTED',
- '{"ListPath": "country-list/foreign-exchange-reserves", "IndicatorPath": "foreign-exchange-reserves"}', 100),
+ '{"IndicatorPath": "foreign-exchange-reserves", "RelatedName": "Foreign Exchange Reserves"}', 100),
 ('TRADING_ECONOMICS_MACRO', 'IMPORTS_GOODS_REPORTED', 'imports', 'AS_REPORTED', 'AS_REPORTED',
- '{"ListPath": "country-list/imports", "IndicatorPath": "imports"}', 100),
+ '{"IndicatorPath": "imports", "RelatedName": "Imports"}', 100),
 -- FRED mappings [2026-09-10].
 --
 -- source_indicator_code is 'SEE_SeriesByCountry' rather than a mnemonic,
@@ -1359,6 +1428,12 @@ INSERT INTO signal_rules
  'The same five points, and the same shared governance band table.', 'WGI_GOVERNANCE_SCORE'),
 ('RULE_OF_LAW_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'scored',
  'The same five points, and the same shared governance band table.', 'WGI_GOVERNANCE_SCORE'),
+('VOICE_ACCOUNTABILITY_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'context',
+ 'Shown, not scored. The same five points and governance band table as the three that score.', 'WGI_GOVERNANCE_SCORE'),
+('GOVERNMENT_EFFECTIVENESS_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'context',
+ 'Shown, not scored. The same five points and governance band table as the three that score.', 'WGI_GOVERNANCE_SCORE'),
+('CONTROL_OF_CORRUPTION_WGI', 400, 200, 'ABS', 'UP_GOOD', 5.0, 5.0, 1, 'context',
+ 'Shown, not scored. The same five points and governance band table as the three that score.', 'WGI_GOVERNANCE_SCORE'),
 ('SOVEREIGN_RATING_CREDR', 400, 200, 'ABS', 'UP_GOOD', 1.0, 1.0, 0, 'context',
  'One point on Oxford AAA=20 is about one notch. Scored only where no agency rates the market.', NULL),
 ('SOVEREIGN_RATING_EPRE', 400, 200, 'ABS', 'UP_BAD', 1.0, 1.0, 0, 'context',
@@ -1489,6 +1564,28 @@ ON CONFLICT (methodology_version, tier_name) DO UPDATE SET
 -- never moves the composite, and its only mechanical effect is to move a
 -- High risk country into Enhanced monitoring.
 INSERT INTO methodology_parameters (methodology_version, name, value, description) VALUES
+('v2.0.0-operating-reference', 'SEVERITY_COMPOSITE_CRITICAL', 0.3,
+ 'Signals: a composite move of at least this much in one refresh, on the composite as displayed (one decimal), is Critical [user decision 2026-12-12]. One dimension point moves the unrounded composite by 0.25, which displays as 0.2 or 0.3 depending on rounding.'),
+('v2.0.0-operating-reference', 'SEVERITY_ROBUST_Z_MATERIAL', 2,
+ 'Signals: an indicator move at least this many times its own typical move over the same window is statistically unusual - Material. Typical = 1.4826 x the median absolute deviation of its past moves (a robust standard deviation); 2 is about the most extreme 5% of moves.'),
+('v2.0.0-operating-reference', 'SEVERITY_MIN_HISTORY', 8,
+ 'Signals: past moves needed before an indicator''s typical move is measured; with fewer, a move cannot be called unusual.'),
+('v2.0.0-operating-reference', 'CURRENCY_CRASH_PCT', 25,
+ 'Signals: currency crash, Frankel & Rose (1996) - a nominal depreciation against the USD of at least this many percent over twelve months ...'),
+('v2.0.0-operating-reference', 'CURRENCY_CRASH_ACCELERATION_PP', 10,
+ '... that is also at least this many percentage points faster than over the twelve months before. Critical.'),
+('v2.0.0-operating-reference', 'RATING_DISTRESS_NOTCH', 6,
+ 'Signals: a rating action that crosses into or out of this notch or below (CCC+ / Caa1 on sovereign_rating_scale) - substantial credit risk, distress - is Critical.'),
+('v2.0.0-operating-reference', 'RATING_CRITICAL_NOTCHES', 2,
+ 'Signals: a rating action of at least this many notches at once is Critical; a one-notch action is Material.'),
+('v2.0.0-operating-reference', 'FX_STABILISED_BAND_PCT', 2,
+ 'A currency that is NOT a declared peg and whose monthly average rate stayed inside this band (high over low, %) across the 36-month scoring window is treated as administered: its currency score is withheld until an analyst reviews it. The band is the IMF''s de facto "stabilised arrangement" test (AREAER: within a 2% margin for six months or more), on monthly averages so cross-rate noise in daily quotes does not hide it.'),
+('v2.0.0-operating-reference', 'CONFIG_MIN_COVERAGE', 0.8,
+ 'Configuration panel: a custom configuration scores a market only when the indicators present carry at least this share of the weight; the missing weight is spread proportionally and the score is labelled Partial. Below it, no composite (docs/configuration_panel.md, rule 4).'),
+('v2.0.0-operating-reference', 'CONFIG_VOLATILITY_WINDOW_DAYS', 365,
+ 'Configuration panel: FX volatility, when weighted, is measured over this many days - the one-year observation period of market-risk practice (Basel), and the window its draft bands were set for. The three-year figure stays on screen as context; long-horizon crisis risk is the 36-month depreciation (option C, 2026-12-12).'),
+('v2.0.0-operating-reference', 'RATING_JUMP_REVIEW_NOTCHES', 2,
+ 'A scraped rating NEWER than the one it replaces, and more than this many notches from it, is held for analyst review instead of scoring (wikipedia_ratings.py)'),
 ('v2.0.0-operating-reference', 'TREND_WINDOW_DAYS', 365,
  'Twelve-month overlay: each marker compares today with this many days ago'),
 ('v2.0.0-operating-reference', 'TREND_RESERVE_CHANGE_MONTHS', 1,
@@ -1714,3 +1811,105 @@ ON CONFLICT (id) DO NOTHING;
 -- sourced precedents (Operating Reference rule 5). On databases that already
 -- held them they were VOIDED, not deleted - undo voids, it never deletes - so
 -- the audit trail still shows what the workbook asserted.
+
+-- Source health [2026-12-12] - backend/source_health.py, the audit page's
+-- "Source health" panel. UPDATE rather than the INSERTs above, because those
+-- are ON CONFLICT DO NOTHING and would never reach an existing database.
+--
+-- refresh_expected_days: a source whose last SUCCESSFUL run is older than this
+-- is shown OVERDUE. 45 for anything published daily, monthly or quarterly - a
+-- refresh at least every six weeks keeps a quarter's last calculation current;
+-- 120 for the annual series, which a monthly refresh would not move.
+UPDATE data_sources SET refresh_expected_days = 45
+ WHERE code IN ('FRANKFURTER', 'IMF_IL', 'IMF_ER', 'OXFORD_ECONOMICS', 'FRED',
+                'TRADING_ECONOMICS', 'TRADING_ECONOMICS_MACRO', 'WIKIPEDIA');
+UPDATE data_sources SET refresh_expected_days = 120
+ WHERE code IN ('WORLD_BANK', 'WORLD_BANK_WGI', 'IMF_DATAMAPPER');
+-- Links rot slowly; once a quarter is enough to catch it within the quarter.
+UPDATE data_sources SET refresh_expected_days = 90 WHERE code = 'SOURCE_LINK_CHECK';
+-- retired_on: the source is gone and is no longer run. Its observations stay.
+--   THEGLOBALECONOMY: every rating page answers HTTP 410 Gone since 2026-12.
+--   WORLD_BANK_WGI_GLOBAL: the percentile experiment removed on 2026-09-17
+--   (SPEC.md, "Governance is scored on the ABSOLUTE WGI score").
+UPDATE data_sources SET retired_on = '2026-12-12' WHERE code = 'THEGLOBALECONOMY';
+UPDATE data_sources SET retired_on = '2026-09-17' WHERE code = 'WORLD_BANK_WGI_GLOBAL';
+
+-- Signal severity [2026-12-12] - backend/severity.py. Reserve cover crossing 3
+-- months of imports, either way, is Critical: the IMF's long-standing rule of
+-- thumb (the IMF itself notes it is too lenient for pegged regimes). The WGI
+-- scores are called real only when the World Bank's 90% intervals do not
+-- overlap; everything else uses the robust "twice the normal move" test.
+UPDATE signal_rules SET critical_level = 3
+ WHERE indicator_code IN ('RESERVES_MONTHS_IMPORT', 'RESERVES_MONTHS_IMPORT_GS',
+                          'RESERVES_MONTHS_IMPORT_WDI', 'RESERVES_MONTHS_IMPORT_IMF');
+UPDATE signal_rules SET significance_test = 'WGI_INTERVAL'
+ WHERE band_indicator = 'WGI_GOVERNANCE_SCORE';
+
+-- The scoring catalogue [2026-12-12] - docs/configuration_panel.md. Default
+-- weights are the Operating Reference's EQUIVALENT weights in basis points:
+-- 0.25 per dimension, so 1250 for each of the two inputs of I, J and L, 625 for
+-- each depreciation (they share J's currency half), 2500 for K. The default
+-- itself stays the formula (round-downs included); these are the panel's
+-- starting point. The expropriation flag is not here: it is a cap, not a weight.
+INSERT INTO scoring_indicators
+    (score_key, label, dimension, band_table, default_weight_bp, eligible, sort_order, note) VALUES
+('sovereign_rating', 'Sovereign rating (weakest current; else IMF debt-distress rating)', 'I', 'SOVEREIGN_RISK', 1250, 1, 10,
+ 'One indicator: the rating and its LIC-DSA substitute are a single input. In a custom configuration a market with neither is missing it.'),
+('political_stability', 'Political stability (WGI)', 'I', 'WGI_GOVERNANCE_SCORE', 1250, 1, 20, NULL),
+('voice_accountability', 'Voice and accountability (WGI)', 'I', 'WGI_GOVERNANCE_SCORE', 0, 1, 25,
+ 'Not in the default. The World Bank warns its six dimensions share sources - weighting several counts the same evidence more than once.'),
+('reserve_cover', 'Reserve cover, months of imports (resolved)', 'J', 'RESERVES_MONTHS_IMPORT', 1250, 1, 30,
+ 'One resolved figure. The individual sources measure different things and are not offered separately.'),
+('depreciation_3m', 'Worst 3-month depreciation', 'J', 'FX_DEPRECIATION_3M', 625, 1, 40, NULL),
+('depreciation_36m', '36-month depreciation', 'J', 'FX_DEPRECIATION_36M', 625, 1, 50, NULL),
+('fx_volatility_12m', 'FX volatility, last 12 months (DRAFT bands)', 'J', 'FX_VOLATILITY', 0, 1, 55,
+ 'Not in the default. Measured over the window in Rules used below; its bands are a draft awaiting the risk function''s confirmation.'),
+('repatriation', 'Convertibility & transfer (repatriation assessment)', 'K', 'REPATRIATION_RAW_TOTAL', 2500, 1, 60, NULL),
+('regulatory_quality', 'Regulatory quality (WGI)', 'L', 'WGI_GOVERNANCE_SCORE', 1250, 1, 70, NULL),
+('rule_of_law', 'Rule of law (WGI)', 'L', 'WGI_GOVERNANCE_SCORE', 1250, 1, 80, NULL),
+('government_effectiveness', 'Government effectiveness (WGI)', 'L', 'WGI_GOVERNANCE_SCORE', 0, 1, 85,
+ 'Not in the default. Shares sources with the other WGI dimensions.'),
+('control_of_corruption', 'Control of corruption (WGI)', 'L', 'WGI_GOVERNANCE_SCORE', 0, 1, 90,
+ 'Not in the default. Shares sources with the other WGI dimensions.'),
+('gdp_growth', 'GDP growth', 'J', NULL, 0, 0, 100,
+ 'No confirmed 1-5 bands: its band table belongs to the retired v1 methodology.'),
+('inflation', 'Inflation', 'J', NULL, 0, 0, 110,
+ 'No confirmed 1-5 bands: its band table belongs to the retired v1 methodology.')
+ON CONFLICT (score_key) DO UPDATE SET
+    label = EXCLUDED.label, dimension = EXCLUDED.dimension, band_table = EXCLUDED.band_table,
+    default_weight_bp = EXCLUDED.default_weight_bp, eligible = EXCLUDED.eligible,
+    sort_order = EXCLUDED.sort_order, note = EXCLUDED.note;
+
+-- Alert concepts [2026-12-12]: one row per market per concept on Signals, the
+-- scored figure first and the other sources as corroboration.
+UPDATE signal_rules SET concept = 'RESERVE_COVER'
+ WHERE indicator_code IN ('RESERVES_MONTHS_IMPORT', 'RESERVES_MONTHS_IMPORT_GS',
+                          'RESERVES_MONTHS_IMPORT_WDI', 'RESERVES_MONTHS_IMPORT_IMF');
+UPDATE signal_rules SET concept = 'RESERVE_STOCK'
+ WHERE indicator_code IN ('RESERVES_FX_USD', 'RESERVES_FX_REPORTED');
+UPDATE signal_rules SET concept = 'OXFORD_SOVEREIGN'
+ WHERE indicator_code IN ('SOVEREIGN_RATING_CREDR', 'SOVEREIGN_RATING_EPRE');
+
+-- Declared pegs [2026-12-12]: the currencies whose flat rate IS the policy, so
+-- a rate that did not move is a measurement, not a warning. Every other flat
+-- rate is reviewed (FX_STABILISED_BAND_PCT; backend/scoring/administered.py).
+INSERT INTO fx_declared_pegs (currency, anchor, note) VALUES
+('XOF', 'EUR', 'CFA franc (WAEMU), fixed parity to the euro'),
+('XAF', 'EUR', 'CFA franc (CEMAC), fixed parity to the euro'),
+('KMF', 'EUR', 'Comorian franc, fixed parity to the euro'),
+('CVE', 'EUR', 'Cabo Verde escudo, fixed parity to the euro'),
+('STN', 'EUR', 'Sao Tome dobra, fixed parity to the euro'),
+('LSL', 'ZAR', 'Lesotho loti, at par with the rand (Common Monetary Area)'),
+('NAD', 'ZAR', 'Namibian dollar, at par with the rand (Common Monetary Area)'),
+('SZL', 'ZAR', 'Eswatini lilangeni, at par with the rand (Common Monetary Area)'),
+('DJF', 'USD', 'Djibouti franc, currency board to the US dollar'),
+('ERN', 'USD', 'Eritrean nakfa, official peg to the US dollar')
+ON CONFLICT (currency) DO UPDATE SET anchor = EXCLUDED.anchor, note = EXCLUDED.note;
+
+-- The analyst's review of a withheld currency score [2026-12-12]: 'CONFIRMED'
+-- (the official rate is genuinely stable - score it as measured) or a score
+-- 1-5 entered from a sourced market rate. In analyst_assessments, so it is
+-- dated, justified and undoable in Old Edits.
+INSERT INTO indicator_definitions (code, name, category) VALUES
+('CURRENCY_RATE_REVIEW', 'Currency - review of a rate that did not move (possibly administered)', 'Financial')
+ON CONFLICT (code) DO NOTHING;

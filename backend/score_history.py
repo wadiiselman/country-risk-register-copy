@@ -26,6 +26,7 @@ quarter maths is backend/scoring/quarter_history.py.
 from __future__ import annotations
 
 import datetime
+import json
 from typing import Any, Dict, List, Optional, Tuple
 
 from backend.operating_reference_inputs import gather_all
@@ -38,6 +39,7 @@ from backend.scoring.quarter_history import (
     trend_from_history,
 )
 from backend.scoring.trend import appetite_tier
+from backend.scoring.configured import indicator_scores
 
 __all__ = ["CARRIED", "CARRIED_WORDS", "COLUMNS", "all_points", "carried_note",
            "ensure_history", "read_market", "read_points", "read_quarter",
@@ -88,9 +90,21 @@ def _snapshot(iso: str, quarter: Dict[str, Any], version: str,
     current_components = current.get("components") or {}
     rating = c.get("rating") or {}
     reserves = c.get("reserves") or {}
-    result = composite(then.get("I"), then.get("J"), current.get("K"),
-                       then.get("L"),
-                       flag_validity=current_components.get("flag_validity"))
+    if then.get("configuration") is not None:
+        # A custom configuration's composite, as the gatherer computed it for
+        # that day (docs/configuration_panel.md). Its K is the day's own.
+        result = then["composite"]
+    else:
+        result = composite(then.get("I"), then.get("J"), current.get("K"),
+                           then.get("L"),
+                           flag_validity=current_components.get("flag_validity"))
+    # Every indicator's band score, so this quarter can be re-scored under a
+    # configuration assigned later - with K carried at today's value, exactly
+    # as the default composite above carries it.
+    scores = indicator_scores(then)
+    scores["repatriation"] = indicator_scores(current)["repatriation"]
+    inputs = json.dumps({"scores": scores,
+                         "flag_validity": current_components.get("flag_validity")})
     return {
         "country_code": iso,
         "quarter": quarter["key"],
@@ -123,6 +137,7 @@ def _snapshot(iso: str, quarter: Dict[str, Any], version: str,
         "flag_validity": current_components.get("flag_validity"),
         "k_source": current_components.get("k_source"),
         "carried": CARRIED,
+        "inputs": inputs,
     }
 
 
@@ -227,6 +242,48 @@ def read_points(conn, version: str, today: Optional[datetime.date] = None,
             for iso, points in out.items()}
 
 
+def _restated_points(conn, version: str, gathered: Dict[str, Dict[str, Any]],
+                     today: Optional[datetime.date], quarters: int,
+                     ) -> Dict[str, List[Tuple[str, Optional[float]]]]:
+    """{iso: points} re-scored under each custom market's current configuration.
+
+    Only markets on a custom configuration; the stored rows are read, never
+    rewritten - they record what the register said at the time.
+    """
+    custom = {iso: r["configuration"] for iso, r in gathered.items()
+              if r.get("configuration") is not None}
+    if not custom:
+        return {}
+    from backend.configurations import weights_of
+    from backend.scoring.configured import weighted_composite
+    min_cov = _rows(conn, "SELECT value FROM methodology_parameters "
+                          "WHERE name = 'CONFIG_MIN_COVERAGE' "
+                          "ORDER BY methodology_version DESC LIMIT 1;")
+    min_cov = float(min_cov[0]["value"]) if min_cov else 0.8
+    today = today or datetime.date.today()
+    order = {q["key"]: (n, q["label"])
+             for n, q in enumerate(recent_quarters(today, quarters))}
+    weights = {cid: weights_of(conn, cid) for cid in set(custom.values())}
+    out: Dict[str, List[Tuple[int, str, Optional[float]]]] = {}
+    for row in _rows(conn, "SELECT country_code, quarter, inputs FROM quarterly_scores "
+                           "WHERE methodology_version = ?;", (version,)):
+        iso = row["country_code"]
+        if iso not in custom or row["quarter"] not in order:
+            continue
+        try:
+            held = json.loads(row["inputs"]) if row["inputs"] else None
+        except ValueError:
+            held = None
+        value = None
+        if held:
+            value = weighted_composite(held.get("scores") or {}, weights[custom[iso]],
+                                       min_cov, held.get("flag_validity"))["value"]
+        rank, label = order[row["quarter"]]
+        out.setdefault(iso, []).append((rank, label, value))
+    return {iso: [(label, value) for _r, label, value in sorted(points)]
+            for iso, points in out.items()}
+
+
 def trend_for_all(conn, version: str, gathered: Dict[str, Dict[str, Any]],
                   today: Optional[datetime.date] = None,
                   quarters: int = QUARTERS) -> Dict[str, Dict[str, Any]]:
@@ -237,6 +294,7 @@ def trend_for_all(conn, version: str, gathered: Dict[str, Dict[str, Any]],
     was written from - so the card and the header cannot disagree about today.
     """
     stored = read_points(conn, version, today, quarters)
+    restated = _restated_points(conn, version, gathered, today, quarters)
     # The appetite tier reads the trend, so it is recomputed here from the same
     # verdict. Left to the gatherer it would still answer from the retired
     # three-marker trend, and the register would carry two different answers to
@@ -246,7 +304,10 @@ def trend_for_all(conn, version: str, gathered: Dict[str, Dict[str, Any]],
     out: Dict[str, Dict[str, Any]] = {}
     for iso, record in gathered.items():
         composite_now = (record.get("composite") or {}).get("value")
-        points = list(stored.get(iso, []))
+        # A market on a custom configuration is compared with its own past
+        # quarters RE-SCORED under that configuration - never a custom
+        # latest quarter against default history (a fake trend).
+        points = list(restated.get(iso) or stored.get(iso, []))
         if points:
             # The current quarter's row is rewritten by every calculation; the
             # screen's own number is the newest of them.

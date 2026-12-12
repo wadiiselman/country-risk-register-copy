@@ -61,13 +61,17 @@ def kenya(seeded_db):
     _obs(conn, "WORLD_BANK_WGI", "POLITICAL_STABILITY_WGI", [("2024-12-31", 40.0)])
     _obs(conn, "WORLD_BANK_WGI", "REGULATORY_QUALITY_WGI", [("2024-12-31", 60.0)])
     _obs(conn, "WORLD_BANK_WGI", "RULE_OF_LAW_WGI", [("2024-12-31", 45.0)])
-    # J: reserve cover 4.5 months (4 to under 6 -> 4) + a flat currency:
-    #    3-month 0 % (under 2 -> 5), 36-month 0 % (0 to under 15 -> 4);
-    #    currency = (5 + 4) / 2 -> 4                                     => J = 4
+    # J: reserve cover 4.5 months (4 to under 6 -> 4) + a near-flat currency
+    #    drifting 0.1% a month: 3-month ~0.3% (under 2 -> 5), 36-month ~3.4%
+    #    (0 to under 15 -> 4); currency = (5 + 4) / 2 -> 4              => J = 4
+    #    Not PERFECTLY flat [2026-12-12]: a flat rate for a currency that is not
+    #    a declared peg is now withheld as administered (test_administered.py);
+    #    the drift keeps it outside the 2% stabilised-arrangement band.
     _obs(conn, "OXFORD_ECONOMICS", "RESERVES_MONTHS_IMPORT", [("2026-06-30", 4.5)])
     rates, d = [], datetime.date(2023, 6, 1)
     while d < AS_OF:
-        rates.append((d.isoformat(), 129.0))
+        months = (d.year - 2023) * 12 + d.month - 6
+        rates.append((d.isoformat(), 129.0 * (1 + 0.001 * months)))
         d += datetime.timedelta(days=1)
     _obs(conn, "FRANKFURTER", "FX_RATE_USD", rates)
     conn.commit()
@@ -282,8 +286,9 @@ def test_no_figure_a_year_before_leaves_the_marker_blank(kenya):
 def test_the_currency_score_combines_three_measures(kenya):
     g = gather_all(kenya, AS_OF)[ISO]["components"]
     assert (g["depreciation"]["score"], g["depreciation_36m"]["score"]) == (5, 4)
-    assert g["volatility"]["value"] == 0.0            # shown, not scored
-    assert g["depreciation_36m"]["value"] == 0.0
+    assert 0 < g["volatility"]["value"] < 1           # shown, not scored
+    # 0.1% a month, Aug 2023 -> Aug 2026: 1 - 1.002 / 1.038 of its value lost.
+    assert g["depreciation_36m"]["value"] == pytest.approx((1 - 1.002 / 1.038) * 100, abs=0.01)
     assert (g["depreciation_36m"]["start_month"], g["depreciation_36m"]["end_month"]) == ("2023-08", "2026-08")
     assert g["currency"] == 4
 
@@ -360,3 +365,41 @@ def test_a_precedent_older_than_the_window_does_not_validate_a_flag(kenya):
     assert g["components"]["precedents"] == 0
     assert g["components"]["flag_validity"] == "NOT_VALID_NO_PRECEDENT"
     assert g["composite"]["capped"] is False
+
+
+# ---- A rate that did not move [2026-12-12, user] -----------------------------
+def _flatten(conn):
+    mapping = _mapping(conn, "FRANKFURTER", "FX_RATE_USD")
+    conn.execute("UPDATE quantitative_observations SET value = 129.0 "
+                 "WHERE source_indicator_mapping_id = ? AND country_code = ?", (mapping, ISO))
+    conn.commit()
+
+
+def test_a_flat_rate_that_is_not_a_peg_is_withheld_until_reviewed(kenya):
+    """Sudan's case: the shilling here never moves, and KES is no declared peg."""
+    _flatten(kenya)
+    g = gather_all(kenya, AS_OF)[ISO]
+    assert g["components"]["currency_review"]["status"] == "WITHHELD"
+    assert g["components"]["currency"] is None and g["J"] is None
+
+
+def test_the_analysts_market_rate_score_releases_it(kenya):
+    _flatten(kenya)
+    rid = _assess(kenya, "CURRENCY_RATE_REVIEW", "2", as_of="2026-09-01")
+    kenya.commit()
+    g = gather_all(kenya, AS_OF)[ISO]
+    assert g["components"]["currency_review"]["status"] == "ANALYST_SCORE"
+    assert g["components"]["currency"] == 2
+    # Undo voids it: withheld again.
+    kenya.execute("UPDATE analyst_assessments SET voided_at = 'x' WHERE id = ?", (rid,))
+    kenya.commit()
+    assert gather_all(kenya, AS_OF)[ISO]["components"]["currency_review"]["status"] == "WITHHELD"
+
+
+def test_confirming_the_rate_scores_it_as_measured(kenya):
+    _flatten(kenya)
+    _assess(kenya, "CURRENCY_RATE_REVIEW", "CONFIRMED", as_of="2026-09-01")
+    kenya.commit()
+    g = gather_all(kenya, AS_OF)[ISO]
+    assert g["components"]["currency_review"]["status"] == "CONFIRMED"
+    assert g["components"]["currency"] == 4          # (5 + 4) / 2, as measured

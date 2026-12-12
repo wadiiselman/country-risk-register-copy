@@ -10,18 +10,27 @@ this on every rerun, for 54 markets.
 
 What each input is, and where it comes from:
 
-  I  rating band      SPEC §3 selection over the latest action per agency, with
-                      the Oxford CREDR fallback and the flagged stale tiers; an
-                      analyst rating dated on or after the selected one stands.
-                      NA / OLD (no rating anywhere) -> rule 2, PS alone.
+  I  rating band      rule 2 as written: the weakest CURRENT agency rating
+                      (acted within RATING_CURRENT_MONTHS); else the IMF LIC-DSA
+                      risk of debt distress; else none, and I rests on political
+                      stability alone. An analyst rating dated on or after the
+                      selected one stands. Oxford CREDR is shown, never scored.
      political stab.  WGI absolute score, banded (WGI_GOVERNANCE_SCORE).
   J  reserve cover    resolve_reserves_cover, banded (RESERVES_MONTHS_IMPORT).
-     depreciation     worst rolling 3-month depreciation, one source's series
-                      (Frankfurter, else IMF), banded (FX_DEPRECIATION_3M).
-  K  judgements       k_score over the newest convertibility and transfer
-                      judgements and the entry-registration fact.
+     currency         ROUNDDOWN(AVERAGE(worst rolling 3-month depreciation,
+                      36-month depreciation)), one source's series (Frankfurter,
+                      else IMF), banded (FX_DEPRECIATION_3M / _36M).
+  K                   the repatriation assessment's score; a later rubric
+                      judgement replaces it.
   L  RQ, RL           WGI absolute scores, banded like political stability.
-  M  flag             the confirmed flag and its validity under rule 5.
+  M  flag             the confirmed flag and its validity under rule 5 - a cap.
+
+  CONFIGURATION [2026-12-12]: a market assigned a custom configuration
+  (backend/configurations.py) has `composite` computed by
+  backend/scoring/configured.py instead; `default_composite` always carries the
+  formula's, and `configuration` names which one `composite` is. Gathered for
+  that purpose but not scored by default: the three other WGI dimensions and FX
+  volatility over CONFIG_VOLATILITY_WINDOW_DAYS.
 
   K  since 2026-09-17 the repatriation risk assessment's score
      (REPATRIATION_RISK_SCORE) stands for K; a rubric judgement dated later
@@ -53,6 +62,10 @@ from backend.scoring.depreciation import depreciation as depreciation_between
 from backend.scoring.operating_reference import (
     composite, currency_score, dimension_i, dimension_j, dimension_l)
 from backend.scoring.reserves_resolver import resolve_reserves_cover
+from backend.configurations import assignments_at, weights_of
+from backend.scoring.administered import (
+    ANALYST_SCORE, WITHHELD, decide as administered_decision, monthly_averages, stabilised)
+from backend.scoring.configured import indicator_scores, weighted_composite
 from backend.scoring.sovereign_selection import (
     AgencyRating, select_sovereign_rating)
 from backend.scoring.trend import (
@@ -96,6 +109,17 @@ INPUT_INDICATORS = ("POLITICAL_STABILITY_WGI", "SOVEREIGN_RATING_CREDR",
 # WGI inputs, keyed by the letter each feeds.
 _WGI = {"POLITICAL_STABILITY_WGI": "ps", "REGULATORY_QUALITY_WGI": "rq",
         "RULE_OF_LAW_WGI": "rl"}
+# The other three WGI dimensions [2026-12-12]: gathered so a configuration can
+# weight them; the default never reads them.
+_WGI_OTHER = {"VOICE_ACCOUNTABILITY_WGI": "va", "GOVERNMENT_EFFECTIVENESS_WGI": "ge",
+              "CONTROL_OF_CORRUPTION_WGI": "cc"}
+# Public, for the Governance tab: which WGI dimensions SCORE, and where. The
+# page reads this rather than restating it, so the screen cannot claim a
+# dimension scores when the composite does not read it [2026-12-12].
+WGI_SCORED = {"POLITICAL_STABILITY_WGI": "half of the sovereign dimension",
+              "REGULATORY_QUALITY_WGI": "half of the regulatory dimension",
+              "RULE_OF_LAW_WGI": "half of the regulatory dimension"}
+assert set(WGI_SCORED) == set(_WGI)
 
 # Selection results that mean "no rating available from any source".
 _NO_RATING = ("NA", "OLD")
@@ -441,11 +465,15 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
             JOIN source_indicator_mappings sim
               ON sim.id = qo.source_indicator_mapping_id
             WHERE sim.indicator_code IN ('POLITICAL_STABILITY_WGI',
-                                         'REGULATORY_QUALITY_WGI', 'RULE_OF_LAW_WGI')
+                                         'REGULATORY_QUALITY_WGI', 'RULE_OF_LAW_WGI',
+                                         'VOICE_ACCOUNTABILITY_WGI',
+                                         'GOVERNMENT_EFFECTIVENESS_WGI',
+                                         'CONTROL_OF_CORRUPTION_WGI')
               AND qo.as_of_date <= ?
         ) WHERE rn = 1;""", (day,)):
         d = _date(r["as_of_date"])
-        wgi.setdefault(r["country_code"], {})[_WGI[r["indicator_code"]]] = {
+        key = _WGI.get(r["indicator_code"]) or _WGI_OTHER[r["indicator_code"]]
+        wgi.setdefault(r["country_code"], {})[key] = {
             "value": float(r["value"]), "as_of_date": r["as_of_date"],
             "score": _score(float(r["value"]), gov_bands),
             # The vintage rule: marked, never forced to 1.
@@ -461,8 +489,30 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
     dep36_months = round(dep36_days * 12 / 365) if dep36_days else None
     vol_bands = _bands(conn, "FX_VOLATILITY")
     vol_days = _window_days(conn, "FX_VOLATILITY")
+    # Volatility as a configuration may weight it: the last year, the one-year
+    # observation period of market-risk practice (option C, 2026-12-12).
+    vol12_days = _parameter(conn, "CONFIG_VOLATILITY_WINDOW_DAYS")
     dep_days = _window_days(conn, "FX_DEPRECIATION_3M")
     dep_months = max(1, round(dep_days * 12 / 365)) if dep_days else None
+    # A flat rate that is not a declared peg does not score until reviewed
+    # (backend/scoring/administered.py). Pegs, currencies and band: seed.
+    pegs = {r["currency"] for r in _rows(conn, "SELECT currency FROM fx_declared_pegs;")}
+    _fr = _rows(conn, "SELECT source_params FROM source_indicator_mappings "
+                      "WHERE source_code = 'FRANKFURTER' LIMIT 1;")
+    try:
+        import json as _json
+        currency_of = _json.loads(_fr[0]["source_params"]).get("CurrencyByCountry", {}) if _fr else {}
+    except (ValueError, TypeError):
+        currency_of = {}
+    stab_band = _parameter(conn, "FX_STABILISED_BAND_PCT")
+    rate_reviews = {r["country_code"]: r for r in _rows(conn, """
+        SELECT country_code, value, as_of_date, justification FROM (
+            SELECT country_code, value, as_of_date, justification,
+                   ROW_NUMBER() OVER (PARTITION BY country_code
+                                      ORDER BY as_of_date DESC) AS rn
+            FROM v_latest_analyst_assessments
+            WHERE indicator_code = 'CURRENCY_RATE_REVIEW' AND as_of_date <= ?
+        ) WHERE rn = 1;""", (day,))}
     fx: Dict[str, Dict[str, list]] = {}
     for r in _rows(conn, """
         SELECT qo.country_code, sim.source_code, qo.as_of_date, qo.value
@@ -589,6 +639,12 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
             precedent_rows.setdefault(r["country_code"], []).append(r)
         precedents = {iso: len(rs) for iso, rs in precedent_rows.items()}
 
+    # ---- Configuration ----------------------------------------------------
+    assigned = assignments_at(conn, as_of)
+    config_weights: Dict[str, Dict[str, int]] = {}
+    min_coverage = _parameter(conn, "CONFIG_MIN_COVERAGE")
+    min_coverage = 0.8 if min_coverage is None else float(min_coverage)
+
     out: Dict[str, Dict[str, Any]] = {}
     for iso in countries:
         # I
@@ -612,6 +668,8 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
         dep36 = {"value": None, "score": None, "source": None,
                  "start_month": None, "end_month": None, "unit_change": None}
         vol = {"value": None, "score": None, "source": None}
+        vol12 = {"value": None, "score": None, "source": None, "window_days": vol12_days}
+        rates = None
         if iso in fx:
             src, rates = choose_series(fx[iso], FX_SOURCE_PRIORITY)
             # Only the CURRENT unit of account is measurable: rates from before a
@@ -637,6 +695,11 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
                                           frequency=freq)
                 if v is not None:
                     vol.update(value=v, score=_score(v, vol_bands), source=src)
+            if freq and vol12_days:
+                v12 = annualised_volatility(rates, window=window_for_period(rates, int(vol12_days)),
+                                            frequency=freq)
+                if v12 is not None:
+                    vol12.update(value=v12, score=_score(v12, vol_bands), source=src)
         if dep_months and iso in fx:
             worst = (worst_depreciation(ends, window_months=DEPRECIATION_WINDOW_MONTHS,
                                         lookback_months=dep_months) if ends else None)
@@ -652,6 +715,21 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
                         lookback_months=dep_months,
                         end_month=_month_shift(worst["anchor_month"], window_months))
         currency = currency_score(dep["score"], dep36["score"])
+        # A rate that did not move, for a currency that is not a declared peg,
+        # is treated as administered: withheld until an analyst reviews it.
+        review_state = {"status": None}
+        if rates and stab_band is not None and dep36_months:
+            avgs = monthly_averages(rates, as_of, dep36_months)
+            flat, spread = stabilised(avgs, float(stab_band), int(dep36_months * 0.8))
+            code = currency_of.get(iso)
+            review_state = administered_decision(flat, code in pegs, rate_reviews.get(iso))
+            review_state.update(range_pct=spread, currency=code, months=len(avgs))
+            if review_state["status"] == WITHHELD:
+                currency = None
+                dep["score"] = dep36["score"] = vol12["score"] = None
+            elif review_state["status"] == ANALYST_SCORE:
+                currency = review_state["score_override"]
+                dep["score"] = dep36["score"] = review_state["score_override"]
         j = dimension_j(res_score, currency)
 
         # K
@@ -749,6 +827,11 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
                                   "justification": rep["justification"]} if rep else None),
                 "regulatory_quality": rq or None,
                 "rule_of_law": rl or None,
+                "voice_accountability": gov.get("va") or None,
+                "government_effectiveness": gov.get("ge") or None,
+                "control_of_corruption": gov.get("cc") or None,
+                "volatility_12m": vol12,
+                "currency_review": review_state,
                 "flag": flag,
                 "flag_validity": validity,
                 "precedents": precedents.get(iso, 0),
@@ -756,4 +839,19 @@ def gather_all(conn, as_of: Optional[datetime.date] = None) -> Dict[str, Dict[st
                 "precedent_window_years": exp_years,
             },
         }
+        # ---- configuration ------------------------------------------------
+        # The formula's composite is always kept; a market on a custom
+        # configuration has `composite` (and so the stored score, the tier, the
+        # snapshot) from the weighted average instead.
+        record = out[iso]
+        record["default_composite"] = n
+        cid = assigned.get(iso)
+        record["configuration"] = cid
+        if cid is not None:
+            if cid not in config_weights:
+                config_weights[cid] = weights_of(conn, cid)
+            custom = weighted_composite(indicator_scores(record), config_weights[cid],
+                                        min_coverage, validity)
+            record["composite"] = custom
+            record["appetite_tier"] = appetite_tier(custom["value"], p["value"], tiers)
     return out

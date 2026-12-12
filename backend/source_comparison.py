@@ -65,6 +65,10 @@ GROUPS: Dict[str, Dict[str, Any]] = {
             ("wgi_ps", "Political stability", "absolute score, 0-100"),
             ("wgi_rq", "Regulatory quality", "absolute score, 0-100"),
             ("wgi_rl", "Rule of law", "absolute score, 0-100"),
+            # The other three World Bank dimensions [2026-12-12]: shown, not scored.
+            ("wgi_va", "Voice and accountability", "absolute score, 0-100, not scored"),
+            ("wgi_ge", "Government effectiveness", "absolute score, 0-100, not scored"),
+            ("wgi_cc", "Control of corruption", "absolute score, 0-100, not scored"),
         ],
     },
     "convertibility": {
@@ -185,6 +189,9 @@ def by_source_rows(conn, gathered: Dict[str, Dict[str, Any]],
     gdp = _latest_measured(conn, "GDP_GROWTH", "WORLD_BANK", day)
     cpi = _latest_measured(conn, "INFLATION", "WORLD_BANK", day)
     trade_credit = _latest_measured(conn, "TRADE_CREDIT_RISK", "OXFORD_ECONOMICS", day)
+    wgi_va = _latest_measured(conn, "VOICE_ACCOUNTABILITY_WGI", "WORLD_BANK_WGI", day)
+    wgi_ge = _latest_measured(conn, "GOVERNMENT_EFFECTIVENESS_WGI", "WORLD_BANK_WGI", day)
+    wgi_cc = _latest_measured(conn, "CONTROL_OF_CORRUPTION_WGI", "WORLD_BANK_WGI", day)
 
     # Volatility is derived, never stored, so it is computed here per SOURCE -
     # each source's own series, never spliced, which is the whole point of the
@@ -266,6 +273,9 @@ def by_source_rows(conn, gathered: Dict[str, Dict[str, Any]],
             "wgi_ps": (components.get("political_stability") or {}).get("value"),
             "wgi_rq": (components.get("regulatory_quality") or {}).get("value"),
             "wgi_rl": (components.get("rule_of_law") or {}).get("value"),
+            "wgi_va": (wgi_va.get(iso) or {}).get("value"),
+            "wgi_ge": (wgi_ge.get(iso) or {}).get("value"),
+            "wgi_cc": (wgi_cc.get(iso) or {}).get("value"),
             "repatriation": record.get("K"),
             "repatriation_basis": components.get("k_source"),
             "flag": ("Y" if components.get("flag") else

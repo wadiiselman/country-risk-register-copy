@@ -59,10 +59,10 @@ def test_attempting_nothing_is_a_failure_not_a_quiet_success():
 
 @pytest.mark.parametrize("module_path", [
     "backend.ingestion.trading_economics",
-    "backend.ingestion.theglobaleconomy",
 ])
 def test_both_ratings_scrapers_use_the_rule(module_path):
-    """One rule, not two that drift."""
+    """One rule, not two that drift. (TheGlobalEconomy's scraper was removed
+    on 2026-12-12 when the site discontinued its rating pages.)"""
     import importlib
     import inspect
     source = inspect.getsource(importlib.import_module(module_path))

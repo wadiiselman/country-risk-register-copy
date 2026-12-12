@@ -51,14 +51,15 @@ methodology says is derived is computed in code and tested, never typed by hand.
 | Source | What it provides | Coverage | Access |
 |---|---|---|---|
 | **World Bank** — World Development Indicators | GDP growth, consumer price inflation | All markets | Free API |
-| **World Bank** — Worldwide Governance Indicators | Regulatory quality, rule of law, political stability | All markets | Free API |
+| **World Bank** — Worldwide Governance Indicators | All six governance dimensions with their 90% confidence ranges; regulatory quality, rule of law and political stability score | All markets | Free API |
 | **Oxford Economics** | Reserves in months of import cover, reserves stock, sovereign rating average (CREDR), sovereign / exchange-rate / trade-credit risk scores | 44 markets | Subscription API key |
 | **IMF** — International Liquidity (SDMX 3.0) | Foreign-exchange reserves, monthly | 20 markets | Free API |
 | **IMF** — Exchange Rates (SDMX 3.0) | Exchange rates, monthly | All markets | Free API |
 | **IMF** — DataMapper (reserve adequacy) | The IMF's own reserves ÷ monthly imports ratio | 9 markets | Free API |
 | **Frankfurter** (v2, 86 central banks) | Exchange rates, daily — the basis of the volatility measure | All markets | Free API |
 | **FRED** — Federal Reserve Bank of St. Louis | Months of import cover (IMF AFRREO), reserves, imports | 51 markets | Free API key |
-| **TradingEconomics** | S&P and Moody's sovereign ratings and rating history | Rated markets | Public web pages |
+| **TradingEconomics** | S&P sovereign ratings and rating history | Rated markets | Public web pages |
+| **Wikipedia** — List of countries by credit rating | S&P, Moody's and Fitch ratings, each dated and cited; implausible jumps held for review | Rated markets | MediaWiki API (CC BY-SA 4.0) |
 | **TradingEconomics** | Foreign-exchange reserves and imports of goods (display only) | 46 markets | Public web pages |
 
 Where several sources measure the same thing, a priority set in the database decides which
@@ -124,13 +125,19 @@ backend/        ingestion (one module per source), scoring, signals, score histo
 db/             schema.sql, seed.sql, bootstrap.py
 frontend/       app.py - the Streamlit dashboard; methodology.py - the per-indicator
                 explanations, filled from the database so they cannot go stale
-references/     two input files run_setup.py imports (see below)
+references/     the inputs run_setup.py imports (see below), the finalised workbooks
+                (final/) and the IMF Article IV records the source check reads
+docs/           configuration_panel.md - the design and rules of the Configuration page
+Start Risk Dashboard.bat, Create desktop shortcut.bat - one-click opening (final_setup.md, Step 8)
 .streamlit/     dashboard configuration
 requirements.txt, .env.example
 SPEC.md         stack, setup, engineering rules, scoring rules
 ```
 
-**`references/` holds two inputs no API provides**, and `run_setup.py` imports both:
+**`references/` holds two inputs no API provides**, and `run_setup.py` imports both
+(the folder also carries the finalised run and expropriation workbooks in `final/`, and the
+IMF Article IV records in `imf_article_iv/` that the convertibility source check matches IMF
+citations against):
 
 - `IMF_LIC_DSA_list_2026-03-31.pdf` - the IMF's published list of debt sustainability analyses.
   A market with no current agency rating is scored on its risk of debt distress from this list.

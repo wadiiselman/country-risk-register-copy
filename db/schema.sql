@@ -60,7 +60,14 @@ CREATE TABLE countries (
 CREATE TABLE data_sources (
     code        TEXT PRIMARY KEY,
     name        TEXT NOT NULL,
-    base_url    TEXT
+    base_url    TEXT,
+    -- Source health (backend/source_health.py), both seed data [2026-12-12]:
+    -- a source whose last SUCCESSFUL run is older than this is OVERDUE on the
+    -- audit page; NULL means never overdue.
+    refresh_expected_days INTEGER,
+    -- Set when the source itself is gone (TheGlobalEconomy, HTTP 410). A retired
+    -- source is not run; its row stays because its observations reference it.
+    retired_on  TEXT
 ) STRICT;
 
 CREATE TABLE indicator_definitions (
@@ -263,6 +270,31 @@ CREATE TABLE sovereign_rating_observations (
     as_of_date          TEXT NOT NULL,
     source_code         TEXT NOT NULL REFERENCES data_sources(code),
     ingestion_run_id    TEXT NOT NULL REFERENCES ingestion_runs(id),
+    -- The citation behind the rating where the source gives one (Wikipedia
+    -- links each row to the agency's own announcement) [2026-12-12].
+    source_url          TEXT,
+    UNIQUE (country_code, agency, as_of_date, rating, ingestion_run_id)
+) STRICT;
+
+-- A scraped rating that would REPLACE the current one by an implausible jump
+-- (more than RATING_JUMP_REVIEW_NOTCHES, seed) [2026-12-12]. Kept OUT of
+-- sovereign_rating_observations on purpose: a held row cannot score, because
+-- no reader of the observations table can see it, rather than because every
+-- reader remembered a filter. The Sovereign tab shows it; an analyst who
+-- confirms it enters it with Edit, as an override.
+CREATE TABLE sovereign_rating_held (
+    id                  TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
+    country_code        TEXT NOT NULL REFERENCES countries(iso_code),
+    agency              TEXT NOT NULL,
+    rating              TEXT NOT NULL,
+    outlook             TEXT,
+    as_of_date          TEXT NOT NULL,
+    previous_rating     TEXT,
+    previous_as_of_date TEXT,
+    reason              TEXT NOT NULL,
+    source_url          TEXT,
+    source_code         TEXT NOT NULL REFERENCES data_sources(code),
+    ingestion_run_id    TEXT NOT NULL REFERENCES ingestion_runs(id),
     UNIQUE (country_code, agency, as_of_date, rating, ingestion_run_id)
 ) STRICT;
 
@@ -278,6 +310,7 @@ WITH ranked AS (
         sro.as_of_date,
         sro.source_code,
         sro.ingestion_run_id,
+        sro.source_url,
         ir.retrieved_at,
         ROW_NUMBER() OVER (
             PARTITION BY sro.country_code, sro.agency
@@ -287,7 +320,7 @@ WITH ranked AS (
     JOIN ingestion_runs ir ON sro.ingestion_run_id = ir.id
 )
 SELECT id, country_code, agency, rating, outlook, as_of_date,
-       source_code, ingestion_run_id, retrieved_at
+       source_code, ingestion_run_id, retrieved_at, source_url
 FROM ranked
 WHERE rn = 1;
 
@@ -515,6 +548,30 @@ CREATE TABLE repatriation_sources (
     UNIQUE (scope, source, supports)
 ) STRICT;
 
+-- One row per citation per link-check run [2026-12-12] - backend/source_verification.py.
+-- APPEND-ONLY, like the observations: a link that dies in June still shows it was
+-- alive in December. Keyed by the citation's URL and claim, not by the
+-- repatriation_sources id, so a re-import of the workbook does not orphan it.
+CREATE TABLE source_link_checks (
+    id                      TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
+    ingestion_run_id        TEXT NOT NULL REFERENCES ingestion_runs(id),
+    checked_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    scope                   TEXT,
+    source                  TEXT,
+    supports                TEXT,
+    url                     TEXT,
+    method                  TEXT,     -- request / local record / none
+    http_status             INTEGER,
+    link_status             TEXT NOT NULL,  -- OK LOCAL_RECORD MISSING UNREACHABLE BLOCKED NOT_PERMITTED
+    final_url               TEXT,
+    terms                   TEXT,     -- JSON list: the claim's checkable terms
+    terms_found             TEXT,     -- JSON list: those found on the page
+    content_status          TEXT,     -- ALL SOME NONE NO_TERMS NOT_READ
+    archive_url             TEXT,     -- Wayback copy closest to the citation date
+    archive_content_status  TEXT,
+    note                    TEXT
+) STRICT;
+
 -- Signal rules: what counts as a move worth telling the analyst about
 -- [2026-09-28, user: "if an extraction is done and one indicator deteriorated
 -- or improved significantly the analyst will be aware of it"].
@@ -552,7 +609,131 @@ CREATE TABLE signal_rules (
     -- that governance is banded the same way wherever it is read.
     band_indicator          TEXT REFERENCES indicator_definitions(code),
     role                    TEXT NOT NULL DEFAULT 'context',
+    note                    TEXT,
+    -- Severity [2026-12-12, user] - backend/severity.py.
+    -- A LEVEL whose crossing, either way, is Critical: 3 months of import cover
+    -- (the IMF's rule of thumb) on the reserve-cover indicators. NULL: none.
+    critical_level          REAL,
+    -- How "is this move real?" is decided: ROBUST_Z (more than
+    -- SEVERITY_ROBUST_Z_MATERIAL times the indicator's own typical move over the
+    -- same window) or WGI_INTERVAL (the World Bank's 90% intervals do not
+    -- overlap). A move that fails it is never more than Minor.
+    significance_test       TEXT NOT NULL DEFAULT 'ROBUST_Z',
+    -- Alerts on the same CONCEPT for one market are shown as ONE row: the scored
+    -- figure leads, the others are listed as corroboration [2026-12-12, user].
+    -- Reserve cover from Oxford, FRED and the World Bank used to raise three
+    -- alerts for one move. NULL: the indicator is its own concept.
+    concept                 TEXT
+) STRICT;
+
+-- Declared exchange-rate pegs [2026-12-12, user]. A currency whose rate did not
+-- move is scored normally ONLY when it is on this list; any other currency
+-- that held inside the IMF's stabilised-arrangement band is treated as an
+-- ADMINISTERED rate and its currency score is withheld until an analyst reviews
+-- it (backend/scoring/administered.py). Seed data: a peg is a policy fact.
+CREATE TABLE fx_declared_pegs (
+    currency                TEXT PRIMARY KEY,
+    anchor                  TEXT NOT NULL,
     note                    TEXT
+) STRICT;
+
+-- Scoring configuration [2026-12-12, user] - docs/configuration_panel.md,
+-- backend/scoring/configured.py, backend/configurations.py.
+--
+-- The CATALOGUE of indicators an analyst may weight: seed data. `score_key` is
+-- the name backend/scoring/configured.py reads the indicator's 1-5 band score
+-- under; `default_weight_bp` is its EQUIVALENT weight in the Operating Reference
+-- (basis points, 10000 = 100%), the panel's starting point. eligible = 0 lists
+-- it greyed out with `note` saying why.
+CREATE TABLE scoring_indicators (
+    score_key               TEXT PRIMARY KEY,
+    label                   TEXT NOT NULL,
+    dimension               TEXT NOT NULL,      -- I / J / K / L, for the per-dimension totals
+    band_table              TEXT,               -- the seeded band table that scores it
+    default_weight_bp       INTEGER NOT NULL DEFAULT 0,
+    eligible                INTEGER NOT NULL DEFAULT 1,
+    sort_order              INTEGER NOT NULL DEFAULT 0,
+    note                    TEXT
+) STRICT;
+
+-- A named set of weights. Immutable once written: a change is a NEW
+-- configuration, so every score ever produced can name exactly what made it.
+CREATE TABLE scoring_configurations (
+    id                      TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
+    name                    TEXT NOT NULL,
+    created_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    created_by              TEXT NOT NULL,
+    reason                  TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE scoring_configuration_weights (
+    configuration_id        TEXT NOT NULL REFERENCES scoring_configurations(id),
+    score_key               TEXT NOT NULL REFERENCES scoring_indicators(score_key),
+    weight_bp               INTEGER NOT NULL CHECK (weight_bp > 0),
+    PRIMARY KEY (configuration_id, score_key)
+) STRICT;
+
+-- Which configuration scores which market, from when. APPEND-ONLY with undo by
+-- voiding, like every analyst entry; the newest non-voided assignment dated on
+-- or before a day is the one in force that day. configuration_id NULL means the
+-- DEFAULT - the Operating Reference formula itself - which is how "reset to
+-- default" is recorded (and undone).
+CREATE TABLE configuration_assignments (
+    id                      TEXT PRIMARY KEY DEFAULT (lower(hex(randomblob(4))||'-'||hex(randomblob(2))||'-4'||substr(hex(randomblob(2)),2)||'-'||substr('89ab',1+(abs(random())%4),1)||substr(hex(randomblob(2)),2)||'-'||hex(randomblob(6)))),
+    country_code            TEXT NOT NULL REFERENCES countries(iso_code),
+    configuration_id        TEXT REFERENCES scoring_configurations(id),
+    as_of_date              TEXT NOT NULL,
+    created_at              TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    created_by              TEXT NOT NULL,
+    reason                  TEXT NOT NULL,
+    voided_at               TEXT,
+    voided_by               TEXT
+) STRICT;
+
+-- Every market's scores at every recalculation [2026-12-12, user: "after
+-- ingesting the data and recalculating the new scores ... the list of all
+-- deterioration ... and all improvements"]. APPEND-ONLY. quarterly_scores keeps
+-- one row per quarter and overwrites the current one, and composite_scores keeps
+-- only the composite, so neither can say what the PREVIOUS refresh said about a
+-- dimension. snapshot_at is shared by every market in one calculation.
+CREATE TABLE score_snapshots (
+    snapshot_at             TEXT NOT NULL,
+    methodology_version     TEXT NOT NULL REFERENCES methodologies(version),
+    country_code            TEXT NOT NULL REFERENCES countries(iso_code),
+    composite               REAL,
+    band                    TEXT,
+    appetite_tier           TEXT,
+    trend                   TEXT,
+    i_score                 REAL,
+    j_score                 REAL,
+    k_score                 REAL,
+    l_score                 REAL,
+    rating                  TEXT,
+    rating_score            REAL,
+    political_stability     REAL,
+    reserves_months         REAL,
+    reserves_score          REAL,
+    reserves_source         TEXT,
+    depreciation_3m         REAL,
+    depreciation_36m        REAL,
+    currency_score          REAL,
+    regulatory_quality      REAL,
+    rule_of_law             REAL,
+    expropriation_flag      INTEGER,
+    flag_validity           TEXT,
+    k_source                TEXT,
+    -- Which scoring configuration produced this row [user, 2026-12-12: "what
+    -- happens when the analyst changes the selected indicators and the weights -
+    -- the scores may vary significantly"]. A comparison across two
+    -- configurations is SPLIT: the earlier inputs are re-scored under the new
+    -- configuration, so the data effect (what moved in the country) is
+    -- alerted on and the method effect (what the reweighting moved) is shown
+    -- apart from it, never as a deterioration or improvement.
+    configuration           TEXT NOT NULL DEFAULT 'operating-reference',
+    -- Every indicator's value and band score, JSON, so a snapshot can be
+    -- re-scored under another configuration without the data of that day.
+    inputs                  TEXT,
+    PRIMARY KEY (snapshot_at, methodology_version, country_code)
 ) STRICT;
 
 -- The register's own history, one row per market per QUARTER
@@ -608,6 +789,10 @@ CREATE TABLE quarterly_scores (
     k_source                TEXT,
     carried                 TEXT,
     calculated_at           TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    -- Every indicator's band score, JSON [2026-12-12]: a market under a custom
+    -- configuration has its trend computed from these quarters RE-SCORED under
+    -- its configuration, so the trend never compares custom with default.
+    inputs                  TEXT,
     PRIMARY KEY (country_code, quarter, methodology_version)
 ) STRICT;
 

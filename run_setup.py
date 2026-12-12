@@ -51,7 +51,7 @@ SOURCES = [
     ("IMF - DataMapper ratio", "backend.ingestion.imf_datamapper", "ImfDataMapperIngestor", "IMF_DATAMAPPER", None),
     ("Frankfurter - daily FX", "backend.ingestion.frankfurter", "FrankfurterIngestor", "FRANKFURTER", None),
     ("TradingEconomics - ratings", "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor", "TRADING_ECONOMICS", None),
-    ("TheGlobalEconomy - ratings (3 agencies)", "backend.ingestion.theglobaleconomy", "TheGlobalEconomyRatingsIngestor", "THEGLOBALECONOMY", None),
+    ("Wikipedia - ratings (S&P, Moody's, Fitch)", "backend.ingestion.wikipedia_ratings", "WikipediaRatingsIngestor", "WIKIPEDIA", None),
     ("TradingEconomics - reserves & imports", "backend.ingestion.trading_economics_macro", "TradingEconomicsMacroIngestor", "TRADING_ECONOMICS_MACRO", None),
     ("Oxford Economics", "backend.ingestion.oxford_economics", "OxfordEconomicsIngestor", "OXFORD_ECONOMICS", "OE_API_KEY"),
     ("FRED", "backend.ingestion.fred", "FredIngestor", "FRED", "FRED_API_KEY"),
@@ -288,6 +288,11 @@ def main():
     try:
         _built = ensure_history(_c, OPERATING_REFERENCE_VERSION)
         say(f"  {len(_built)} quarter(s) built: {', '.join(_built) or 'already held'}")
+        # The snapshot Signals compares the next refresh against.
+        from backend.operating_reference_inputs import gather_all
+        from backend.score_snapshots import record_snapshot
+        _stamp = record_snapshot(_c, OPERATING_REFERENCE_VERSION, gather_all(_c))
+        say(f"  scores snapshot recorded ({_stamp[:16]})")
     finally:
         _c.close()
 

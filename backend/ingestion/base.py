@@ -122,8 +122,11 @@ class BaseIngestor(ABC):
                 return
 
             total_inserted = 0
+            attempts = 0
+            failures = 0
             for mapping in mappings:
                 for country_code in countries:
+                    attempts += 1
                     try:
                         # Fetch and parse implementation from child class
                         observations, raw_payload = self.fetch_and_parse(country_code, mapping)
@@ -170,13 +173,21 @@ class BaseIngestor(ABC):
                             conn.commit()
                             total_inserted += len(observations)
                     except Exception as e:
+                        failures += 1
+                        raw_responses.append(f"Mapping: {mapping['indicator_code']}, Country: {country_code}\nERROR {e}")
                         print(f"Error fetching data for {country_code} ({mapping['indicator_code']}): {e}")
                         traceback.print_exc()
 
             # Compile raw payload reference log
             full_raw_log = "\n\n=== NEXT PAYLOAD ===\n\n".join(raw_responses) if raw_responses else "No responses retrieved."
-            self.update_run(conn, run_id, "SUCCESS", full_raw_log)
-            print(f"Synchronized ingestion run {run_id}. Inserted {total_inserted} observations.")
+            # Never SUCCESS by default: a run that wrote nothing, or whose
+            # every fetch raised, is recorded FAILED with the reason first.
+            status, reason = observation_run_status(attempts, failures, total_inserted)
+            if reason:
+                full_raw_log = reason + "\n\n" + full_raw_log
+                print(reason)
+            self.update_run(conn, run_id, status, full_raw_log)
+            print(f"Synchronized ingestion run {run_id} ({status}). Inserted {total_inserted} observations.")
 
         except Exception as e:
             print(f"Fatal error running sync for source {self.source_code}: {e}")
@@ -192,6 +203,35 @@ class BaseIngestor(ABC):
         Must return (List of observations (dict: as_of_date, value, source_vintage), Raw String payload).
         """
         pass
+
+
+def observation_run_status(attempts: int, failures: int, inserted: int):
+    """(status, reason) for a run that writes quantitative_observations.
+
+    [2026-12-12: TradingEconomics rebuilt its site; every fetch raised, 0 rows
+    were written, and BaseIngestor recorded SUCCESS anyway, because it wrote
+    SUCCESS whatever its fetches did.]
+
+    The same reasoning as ratings_run_status below. Every insert is keyed by
+    its run id, so a working run always writes rows: a run that wrote none
+    read nothing, whatever the HTTP status codes said. Some markets failing is
+    news about those markets - the run stays green and the count is recorded.
+    """
+    if attempts <= 0:
+        return "FAILED", "nothing was attempted"
+    if failures >= attempts:
+        return "FAILED", (
+            f"every fetch failed ({failures} of {attempts}). The source has most "
+            f"likely changed or is down. Nothing was written; the previous "
+            f"observations stand.")
+    if inserted <= 0:
+        return "FAILED", (
+            f"0 observations were written from {attempts} fetches ({failures} "
+            f"raised). A source that answers but yields nothing has most likely "
+            f"changed shape. The previous observations stand.")
+    if failures:
+        return "SUCCESS", f"{failures} of {attempts} fetches failed; see the log."
+    return "SUCCESS", ""
 
 
 def ratings_run_status(attempted: int, parsed: int, failures: int):

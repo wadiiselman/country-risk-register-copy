@@ -18,8 +18,25 @@ from backend.changelog import has_value, is_voided
 from backend.signal_feed import (
     NEW_WITHIN_DAYS as SIGNAL_NEW_DAYS,
     load_rules as signal_rules,
+    signals_all,
     signals_for,
     summary as signal_summary,
+)
+from backend.score_snapshots import (
+    notch_map as rating_notch_map,
+    read_quarter_as_snapshot,
+    read_snapshot,
+    record_snapshot,
+    severity_params,
+    snapshot_stamps,
+)
+from backend.severity import (
+    CRITICAL as SEV_CRITICAL,
+    MATERIAL as SEV_MATERIAL,
+    MINOR as SEV_MINOR,
+    compare_snapshots,
+    group_pooled as group_pooled_alerts,
+    summary as severity_summary,
 )
 from backend.score_history import (
     COLUMNS as HISTORY_COLUMNS,
@@ -36,6 +53,32 @@ from backend.scoring.quarter_history import (
     countdown as quarter_countdown,
     recent_quarters,
 )
+from backend.source_health import source_health
+from backend.configurations import (
+    DEFAULT_NAME as CONFIG_DEFAULT_NAME,
+    assign as assign_configuration,
+    catalogue as scoring_catalogue,
+    create_configuration,
+    weights_of as configuration_weights,
+)
+from backend.scoring.configured import (
+    TOTAL_BP as CONFIG_TOTAL_BP,
+    default_weights as config_default_weights,
+    dimension_totals as config_dimension_totals,
+    governance_share as config_governance_share,
+    indicator_scores,
+    validate_weights as validate_config_weights,
+    weighted_composite,
+)
+from backend.score_snapshots import rating_actions as rating_actions_between
+from backend.score_snapshots import restate as restate_snapshots
+from backend.source_verification import (
+    LINK_LABELS as SOURCE_LINK_LABELS,
+    NEEDS_ATTENTION as SOURCE_NEEDS_ATTENTION,
+    content_label as source_content_label,
+    latest_checks as latest_source_checks,
+    run as run_source_verification,
+)
 from backend.attention import (
     INDICATORS as ATTENTION_INDICATORS,
     INPUT as ATTENTION_INPUT,
@@ -51,9 +94,11 @@ from backend.source_comparison import (
 from backend.operating_reference_inputs import (
     FX_SOURCE_PRIORITY,
     INPUT_INDICATORS as OR_INPUT_INDICATORS,
+    WGI_SCORED,
     gather_all as gather_operating_reference,
     reserves_resolutions as backend_reserves_resolutions,
 )
+from backend.governance import dimensions as wgi_dimensions, wgi_rows
 
 from backend.expropriation import (
     compute_suggested_flag,
@@ -125,7 +170,7 @@ st.set_page_config(
 
 # Row clicks on the "All Countries" table navigate here. Two triggers feed
 # the same pre-seeding logic below, both handled before the sidebar widgets
-# they pre-select (keys "nav_page" / "country_select") are instantiated -
+# they pre-select (the "nav_page" key and the stored "country_code") are instantiated -
 # Streamlit only honors a session_state assignment for a widget's key if
 # it happens before that widget's own call in this script run:
 # 1. URL query params (?nav=profile&country=XXX) - kept for direct links.
@@ -137,11 +182,11 @@ st.set_page_config(
 _qp = st.query_params
 if _qp.get("nav") == "profile" and "country" in _qp:
     st.session_state["nav_page"] = "Country Risk Profile"
-    st.session_state["country_select"] = _qp["country"]
+    st.session_state["country_code"] = _qp["country"]
     st.query_params.clear()
 elif "_pending_nav_country" in st.session_state:
     st.session_state["nav_page"] = "Country Risk Profile"
-    st.session_state["country_select"] = st.session_state.pop("_pending_nav_country")
+    st.session_state["country_code"] = st.session_state.pop("_pending_nav_country")
 
 # The firm's mark at the top of the sidebar, above everything else - the same
 # placement as the compliance dashboard, so the two tools read as one set. The
@@ -451,6 +496,7 @@ def run_command(sql, params=None):
     _quarterly_trends.clear()
     _reserves_resolutions.clear()
     _fx_volatility_all.clear()
+    _signals_all.clear()
     run_query.clear()
 
 
@@ -473,6 +519,7 @@ def run_commands(statements):
     _quarterly_trends.clear()
     _reserves_resolutions.clear()
     _fx_volatility_all.clear()
+    _signals_all.clear()
     run_query.clear()
 
 
@@ -507,11 +554,26 @@ def _quarterly_trends():
     """
     conn = get_db_connection()
     try:
-        built = ensure_history(conn, selected_methodology)
-        if built:
-            # Only ever on a fresh database or the first load of a new quarter.
-            st.toast(f"Built the composite history for {len(built)} quarter(s).")
+        # Builds any quarter not yet stored - only on a fresh database or the
+        # first load of a new quarter. NOTHING is drawn in here [2026-12-12]: a
+        # cached function that calls a Streamlit element (it used to toast
+        # "Built the composite history") has that element REPLAYED on later
+        # cache hits, and Streamlit 1.64 refuses to replay it inside a layout
+        # block the function did not create - CacheReplayClosureError, the
+        # profile page down on the first day of every quarter.
+        ensure_history(conn, selected_methodology)
         return trend_for_all(conn, selected_methodology, _operating_reference_all())
+    finally:
+        conn.close()
+
+
+@st.cache_data(ttl=CACHE_TTL_SECONDS,
+               show_spinner="Reading every market's signals\N{HORIZONTAL ELLIPSIS}")
+def _signals_all():
+    """{iso: [signal]} for the whole register - plain dicts, never a connection."""
+    conn = get_db_connection()
+    try:
+        return signals_all(conn)
     finally:
         conn.close()
 
@@ -1458,25 +1520,84 @@ selected_methodology = methodologies_df["version"].iloc[0]
 #
 # Change Log is its own page rather than a panel: it is per-country history
 # plus undo, and it needs the room.
-page = st.sidebar.radio(
-    "Navigate Page",
-    ["All Countries", "Country Risk Profile", "Signals", "History",
-     "Change Log", "Data Ingestion Audit"],
-    key="nav_page"
-)
+# Page order [user, 2026-12-12]. "Change Log" is now "Old Edits".
+PAGES = ["All Countries", "Country Risk Profile", "Old Edits", "Configuration",
+         "History", "Signals", "Data Ingestion Audit"]
+page = st.sidebar.radio("Navigate Page", PAGES, key="nav_page")
 
-# The country is a plain dropdown, in the sidebar, always visible.
-#
-# It was briefly a two-step "Change country" button on the profile page.
-# That was worse: switching market is the single most common thing anyone
-# does here, and it cost a click and a page state to get to a list that
-# could simply be shown.
-selected_country_code = st.sidebar.selectbox(
-    "Country",
-    options=list(countries_df["iso_code"]),
-    format_func=lambda x: countries_df[countries_df["iso_code"] == x]["name"].values[0],
-    key="country_select",
-)
+# The chosen market [user, 2026-12-12]. ONE stored selection, read here so
+# every page sees the same market, and a picker at the TOP of each page that
+# is about one market (_country_picker) - not a sidebar dropdown that implied
+# it filtered every page. Pages about the whole register show none. Still a
+# plain dropdown, one click away: switching market is the most common thing
+# anyone does here, which is why it was never a two-step button.
+_COUNTRY_CODES = list(countries_df["iso_code"])
+if st.session_state.get("country_code") not in _COUNTRY_CODES:
+    st.session_state["country_code"] = _COUNTRY_CODES[0]
+selected_country_code = st.session_state["country_code"]
+
+
+def _country_label(code):
+    return countries_df[countries_df["iso_code"] == code]["name"].values[0]
+
+
+def _sync_country(widget_key):
+    st.session_state["country_code"] = st.session_state[widget_key]
+
+
+def _missing_label(key):
+    """A dimension letter (the default) or an indicator key (a configuration)."""
+    dims = dict(DIMENSIONS)
+    if key in dims:
+        return dims[key]
+    labels = dict(zip(*[run_query("SELECT score_key, label FROM scoring_indicators;")[c]
+                        for c in ("score_key", "label")]))
+    return labels.get(key, key)
+
+
+def _config_names():
+    """{configuration id: name}, the default under None. Through run_query, so
+    it is cached and cleared with every write - never a connection left open."""
+    frame = run_query("SELECT id, name FROM scoring_configurations;")
+    out = {None: CONFIG_DEFAULT_NAME}
+    out.update(dict(zip(frame["id"], frame["name"])) if not frame.empty else {})
+    return out
+
+
+def _recalculate_and_snapshot():
+    """After a configuration is applied, reset or undone: store the composites,
+    rewrite the current quarter, and record a snapshot - so the stored score,
+    the History page and Signals all see the change at once."""
+    conn = get_db_connection()
+    try:
+        calculate_operating_reference(datetime.date.today(), selected_methodology, conn=conn)
+        gathered = gather_operating_reference(conn)
+        record_quarter(conn, selected_methodology, gathered)
+        record_snapshot(conn, selected_methodology, gathered)
+    finally:
+        conn.close()
+    _operating_reference_all.clear()
+    _by_source_all.clear()
+    _quarterly_trends.clear()
+    _reserves_resolutions.clear()
+    _fx_volatility_all.clear()
+    _signals_all.clear()
+    run_query.clear()
+
+
+def _country_picker(widget_key):
+    """The market dropdown, at the top of a single-market page.
+
+    Each page has its own widget key: Streamlit forgets a widget's state when
+    the page that drew it is not drawn, so the selection lives in
+    session_state["country_code"] and every picker is seeded from it before it
+    is drawn. The change callback runs BEFORE the rerun, so the whole page,
+    including what was read above the picker, shows the new market.
+    """
+    st.session_state[widget_key] = st.session_state["country_code"]
+    _col, _ = st.columns([1, 3])
+    _col.selectbox("Country", options=_COUNTRY_CODES, format_func=_country_label,
+                   key=widget_key, on_change=_sync_country, args=(widget_key,))
 
 # The analyst identity every write is stamped with. Still the placeholder
 # UUID (SPEC.md, "Known issues": the audit trail is not real until identity
@@ -1510,7 +1631,14 @@ if page == "All Countries":
     base_df["tier_name"] = base_df["overall_score"].map(
         lambda v: _composite_band(v)[0] if pd.notna(v) else None)
     base_df["missing"] = base_df["iso_code"].map(
-        lambda i: ", ".join(dict(DIMENSIONS)[m] for m in (_or(i, "composite", "missing") or [])))
+        lambda i: ", ".join(_missing_label(m) for m in (_or(i, "composite", "missing") or [])))
+    # Which configuration scored each market, and the default formula's score
+    # beside it [docs/configuration_panel.md, comparability].
+    _cfg_names = _config_names()
+    base_df["configuration"] = base_df["iso_code"].map(
+        lambda i: _cfg_names.get(_or(i, "configuration"), CONFIG_DEFAULT_NAME))
+    base_df["default_score"] = base_df["iso_code"].map(
+        lambda i: _or(i, "default_composite", "value"))
     # Trend and appetite tier read the COMPOSITE'S OWN HISTORY, by quarter
     # [user, 2026-09-27] - the same verdict the profile header shows. The
     # gatherer still computes its three input markers; they are no longer what
@@ -1888,6 +2016,13 @@ if page == "All Countries":
             # ---- what needs a person -------------------------------------
             "Needs attention": filtered_df["status_text"],
         })
+        # Which configuration scored each market, and the default formula's
+        # score beside it - shown only while some market is on a custom one
+        # (docs/configuration_panel.md, comparability).
+        if (filtered_df["configuration"] != CONFIG_DEFAULT_NAME).any():
+            _at = list(display_df.columns).index("Band") + 1
+            display_df.insert(_at, "Default composite", _num("default_score", 1).values)
+            display_df.insert(_at, "Scored by", filtered_df["configuration"].values)
 
         _download_table(display_df, "country_risk_register", "dl_register",
                         sheet_name="Register",
@@ -2021,7 +2156,10 @@ if page == "All Countries":
                    "dep36": _bands_for("FX_DEPRECIATION_36M"),
                    "wgi_ps": _bands_for("WGI_GOVERNANCE_SCORE"),
                    "wgi_rq": _bands_for("WGI_GOVERNANCE_SCORE"),
-                   "wgi_rl": _bands_for("WGI_GOVERNANCE_SCORE")}
+                   "wgi_rl": _bands_for("WGI_GOVERNANCE_SCORE"),
+                   "wgi_va": _bands_for("WGI_GOVERNANCE_SCORE"),
+                   "wgi_ge": _bands_for("WGI_GOVERNANCE_SCORE"),
+                   "wgi_cc": _bands_for("WGI_GOVERNANCE_SCORE")}
 
         def _cell(key, value):
             if value is None:
@@ -2171,6 +2309,7 @@ elif page == "Country Risk Profile":
                      else selected_country_code)
     # One heading: the market first, then what the page is.
     st.header(f"🔎 {_country_name} \N{EM DASH} Country Risk Profile")
+    _country_picker("pick_country_profile")
 
     # ---- Header strip: the Operating Reference, computed live ------------
     # The composite and its four dimensions come from the same gatherer the
@@ -2237,8 +2376,16 @@ elif page == "Country Risk Profile":
                          if _n["capped"] else ""))
                      if _n["value"] is not None else
                      "incomplete \N{EM DASH} " + ", ".join(
-                         _missing_names[m].lower() for m in _n["missing"])
-                     + " missing"),
+                         _missing_label(m).lower() for m in _n["missing"])
+                     + " missing")
+                    + (f" \N{MIDDLE DOT} custom configuration "
+                       f"\N{LEFT DOUBLE QUOTATION MARK}{_config_names().get(_or_inputs['configuration'], '')}"
+                       f"\N{RIGHT DOUBLE QUOTATION MARK}, default formula "
+                       + (f"{_or_inputs['default_composite']['value']:.1f}"
+                          if _or_inputs['default_composite']['value'] is not None else "none")
+                       + (f", partial \N{EM DASH} {_n['coverage'] * 100:.0f}% of weight"
+                          if _n.get("partial") else "")
+                       if _or_inputs.get("configuration") is not None else ""),
              "tone": _band_tone},
             {"title": "Trend",
              "value": _q.get("trend") or "\N{EM DASH}",
@@ -2471,6 +2618,67 @@ elif page == "Country Risk Profile":
 
     with tab_sov:
         _edit_button("SOVEREIGN_RISK", "Sovereign risk")
+        # A rating that stands because its source can no longer UPDATE it
+        # [2026-12-12: TheGlobalEconomy withdrew its rating pages]. The rating
+        # is still the agency's latest known action and keeps scoring under the
+        # usual date rules - but a newer action would never reach the register,
+        # so the reader is told which agencies are no longer being watched.
+        # Built from data_sources.retired_on, so a source retired later is
+        # covered without touching this code.
+        _orphaned = run_query(
+            """
+            SELECT r.agency, r.rating, r.as_of_date, d.name AS source, d.retired_on
+            FROM v_latest_sovereign_ratings r
+            JOIN data_sources d ON d.code = r.source_code
+            WHERE r.country_code = ? AND d.retired_on IS NOT NULL
+            ORDER BY r.agency;
+            """, (selected_country_code,))
+        if not _orphaned.empty:
+            _parts = "; ".join(
+                f"{a['agency']} {a['rating']} (action dated {a['as_of_date']})"
+                for a in _orphaned.to_dict("records"))
+            _src = _orphaned.iloc[0]
+            st.warning(
+                f"**No longer updated:** {_parts}. These come from {_src['source']}, "
+                f"which stopped publishing ratings on {_src['retired_on']}. They still "
+                "count under the usual date rules, but a newer action by "
+                + ("this agency" if len(_orphaned) == 1 else "these agencies")
+                + " would not arrive by itself \N{EM DASH} check the agency and enter "
+                "it with **Edit** if it has changed.")
+        # A scraped rating HELD for review (backend/ingestion/wikipedia_ratings.py):
+        # newer than what stands, but a larger move than a single action usually
+        # makes, from a source anyone can edit. It is not scored. Shown until it
+        # is no longer newer than what stands, or an analyst entry dated on or
+        # after it has been made - confirming it IS that entry.
+        _held = run_query(
+            """
+            SELECT DISTINCT h.agency, h.rating, h.outlook, h.as_of_date,
+                   h.previous_rating, h.previous_as_of_date, h.reason, h.source_url,
+                   d.name AS source
+            FROM sovereign_rating_held h
+            JOIN data_sources d ON d.code = h.source_code
+            LEFT JOIN v_latest_sovereign_ratings r
+              ON r.country_code = h.country_code AND r.agency = h.agency
+            WHERE h.country_code = ?
+              AND (r.as_of_date IS NULL OR h.as_of_date > r.as_of_date)
+              AND NOT EXISTS (
+                  SELECT 1 FROM analyst_overrides o
+                  WHERE o.country_code = h.country_code
+                    AND o.indicator_code = 'SOVEREIGN_RISK'
+                    AND o.voided_at IS NULL
+                    AND o.as_of_date >= h.as_of_date)
+            ORDER BY h.agency, h.as_of_date DESC;
+            """, (selected_country_code,))
+        for _h in _held.to_dict("records"):
+            _link = (f" [Source cited]({_h['source_url']})."
+                     if has_value(_h.get("source_url")) else "")
+            st.warning(
+                f"**Held for review, not scored:** {_h['source']} shows "
+                f"{_h['agency']} **{_h['rating']}** dated {_h['as_of_date']}, "
+                f"against {_h['previous_rating']} ({_h['previous_as_of_date']}) on "
+                f"record \N{EM DASH} {_h['reason']}.{_link} If the agency confirms "
+                "it, enter it with **Edit**; until then the rating on record "
+                "stands.")
         # The selection rule's own constants, so the words on screen
         # follow the rule rather than restate it.
         from backend.scoring.sovereign_selection import (
@@ -2969,9 +3177,18 @@ elif page == "Country Risk Profile":
                     "(Aaa=AAA, Ba1=BB+, B1=B+, Caa1=CCC+), so all three agencies "
                     "sit on one scale.")
             st.markdown(
-                "**Agency ratings (S&P, Moody's, Fitch)** \u2014 from TheGlobalEconomy, "
-                "which carries all three, and TradingEconomics, which carries no "
-                "Fitch. The register scores the WEAKEST of the three; a selection "
+                "**Agency ratings (S&P, Moody's, Fitch)** \u2014 from TradingEconomics "
+                "(S&P) and Wikipedia's [List of countries by credit rating]"
+                "(https://en.wikipedia.org/wiki/List_of_countries_by_credit_rating) "
+                "(all three, each action dated and cited; text licensed "
+                "[CC BY-SA 4.0](https://creativecommons.org/licenses/by-sa/4.0/)). "
+                "Anyone can edit Wikipedia, so a rating with no date or off the "
+                "agency's scale is refused, and one that would move a market by more "
+                "notches than a single action usually does is held for review "
+                "instead of scored. Earlier ratings also came from TheGlobalEconomy, "
+                "which discontinued its rating pages in December 2026; they stay on "
+                "the record with their own dates. The newest dated action per agency "
+                "counts, whoever published it. The register scores the WEAKEST of the three; a selection "
                 "missing an agency is labelled incomplete, because the unobserved "
                 "one could be the weakest.\n\n"
                 "**Oxford CREDR \u2014 \"Credit rating, average\"** (units AAA=20). A "
@@ -3468,6 +3685,62 @@ elif page == "Country Risk Profile":
             )
     with tab_cur:
         _edit_button("FX_CONVERTIBILITY_RISK", "FX convertibility / volatility")
+        # ---- A rate that did not move [2026-12-12, user] -------------------
+        # Not a declared peg, and the monthly average held inside the IMF's
+        # stabilised-arrangement band: the currency score is withheld until an
+        # analyst reviews it (backend/scoring/administered.py). The review is an
+        # analyst assessment - dated, justified, undoable in Old Edits.
+        _cr = ((_or_inputs or {}).get("components") or {}).get("currency_review") or {}
+        if _cr.get("status"):
+            _band = run_query("SELECT value FROM methodology_parameters "
+                              "WHERE name = 'FX_STABILISED_BAND_PCT' LIMIT 1;")
+            _band_v = float(_band["value"].iloc[0]) if not _band.empty else None
+            _what = (f"The {_cr.get('currency') or 'currency'} rate's monthly average "
+                     f"stayed within {_cr['range_pct']:.1f}% over the last "
+                     f"{_cr.get('months')} months"
+                     + (f" \N{EM DASH} inside the IMF's {_band_v:g}% stabilised-arrangement "
+                        "band" if _band_v is not None else "")
+                     + ", and the currency is not a declared peg.")
+            if _cr["status"] == "WITHHELD":
+                st.error(
+                    "**Currency score withheld \N{EM DASH} the rate did not move.** " + _what
+                    + " A flat official rate is most likely administered: scoring it would "
+                    "reward the administration, not the currency. The composite stays "
+                    "incomplete until you review it below.")
+            elif _cr["status"] == "CONFIRMED":
+                st.info("**Flat rate confirmed as genuine** by an analyst on "
+                        f"{(_cr.get('review') or {}).get('as_of_date')}: "
+                        f"{(_cr.get('review') or {}).get('justification')}. " + _what)
+            else:
+                st.warning(
+                    f"**Currency scored {_cr.get('score_override')} by an analyst** on "
+                    f"{(_cr.get('review') or {}).get('as_of_date')}, from a market rate: "
+                    f"{(_cr.get('review') or {}).get('justification')}. " + _what)
+            with st.expander("Review this currency", expanded=_cr["status"] == "WITHHELD"):
+                _choice = st.radio(
+                    "Decision",
+                    ["The official rate is genuinely stable \N{EM DASH} score it as measured",
+                     "Score the currency myself, from a sourced market rate"],
+                    key=f"cur_review_choice_{selected_country_code}")
+                _own = None
+                if _choice.startswith("Score"):
+                    _own = st.selectbox(
+                        "Currency score (1 = worst, 5 = best)", [1, 2, 3, 4, 5],
+                        key=f"cur_review_score_{selected_country_code}")
+                _why = st.text_area(
+                    "Source and reason (required)",
+                    placeholder="The market rate you used, who publishes it, and its date",
+                    key=f"cur_review_why_{selected_country_code}")
+                if st.button("Save review", disabled=not _why.strip(),
+                             key=f"cur_review_save_{selected_country_code}"):
+                    run_command(
+                        "INSERT INTO analyst_assessments (country_code, indicator_code, "
+                        "as_of_date, value, justification, analyst_id) VALUES (?, ?, ?, ?, ?, ?);",
+                        (selected_country_code, "CURRENCY_RATE_REVIEW",
+                         datetime.date.today().isoformat(),
+                         "CONFIRMED" if _own is None else str(_own), _why.strip(), ANALYST_ID))
+                    st.toast("Review saved. Undo it from Old Edits.", icon="✅")
+                    st.rerun()
         from backend.scoring.fx_volatility import (
             PEG_RANGE_PCT, annualised_volatility, choose_series, infer_frequency,
             looks_pegged, observations_per_year, score_volatility,
@@ -4094,75 +4367,96 @@ elif page == "Country Risk Profile":
                 "converting."
             )
     with tab_gov:
-        wgi_latest_df = run_query(
-            """
-            -- v_latest_quantitative_observations, NOT the raw table: the raw
-            -- table is append-only and renders each value once per run - the
-            -- reason every WGI score once appeared twice.
-            SELECT idef.code, idef.name, qo.value, qo.as_of_date
-            FROM v_latest_quantitative_observations qo
-            JOIN source_indicator_mappings sim ON qo.source_indicator_mapping_id = sim.id
-            JOIN indicator_definitions idef ON sim.indicator_code = idef.code
-            WHERE sim.source_code = 'WORLD_BANK_WGI' AND qo.country_code = ?
-              AND qo.as_of_date = (
-                  SELECT MAX(as_of_date) FROM v_latest_quantitative_observations qo2
-                  WHERE qo2.source_indicator_mapping_id = qo.source_indicator_mapping_id
-                    AND qo2.country_code = qo.country_code
-              )
-            ORDER BY idef.name;
-            """,
-            (selected_country_code,)
-        )
+        # The six WGI dimensions [2026-12-12]. Three score (WGI_SCORED, read from
+        # the scoring module so this page cannot disagree with it); three are
+        # shown only. Each carries the World Bank's own 90% interval and source
+        # count, and a year-on-year change is called significant only when the
+        # two intervals do not overlap - backend/governance.py.
+        _gconn = get_db_connection()
+        try:
+            _wgi_all_rows = wgi_rows(_gconn, selected_country_code)
+        finally:
+            _gconn.close()
+        _wgi = wgi_dimensions(_wgi_all_rows)
+        _wgi_bands = _bands_for("WGI_GOVERNANCE_SCORE")
+        _sig_text = {"improved": "a significant improvement",
+                     "declined": "a significant decline",
+                     "within margin": "within the margin of error"}
+
+        def _wgi_card(d):
+            _band = score_from_bands(d["score"], _wgi_bands)
+            _bits = []
+            if _band is not None:
+                # "would score" where it does not: a band beside a dimension that
+                # is not in the composite must not read as if it counted.
+                _bits.append(("scores " if d["code"] in WGI_SCORED else "would score ")
+                             + f"{_band:.0f}")
+            _bits.append(str(d["year"]))
+            if d["lb"] is not None and d["ub"] is not None:
+                _bits.append(f"90% range {d['lb']:.0f}\N{EN DASH}{d['ub']:.0f}")
+            if d["sources"] is not None:
+                _bits.append(f"{d['sources']} sources")
+            if d["change"] is not None:
+                _bits.append(f"{d['change']:+.1f} since {d['previous']['year']}, "
+                             f"{_sig_text.get(d['significance'], 'not compared')}")
+            return {"title": d["name"] + " (WGI)", "value": f"{d['score']:.1f} / 100",
+                    "sub": " \N{MIDDLE DOT} ".join(_bits),
+                    "tone": "score" if d["code"] in WGI_SCORED else "neutral"}
 
         # ---- 1. SCORE FIRST ----------------------------------------------
-        # Dimension L (regulatory quality and rule of law) and dimension I's
-        # political-stability half both come from the WGI scores below.
-        cards = [(_dimension_cards(_or_inputs)[3] if _or_inputs is not None else
-                  {"title": "L \N{MIDDLE DOT} Regulatory", "value": "\N{EM DASH}",
-                   "sub": "no data", "tone": "input"})]
-        # Each indicator as the Operating Reference scores it: the World
-        # Bank's ABSOLUTE 0-100 governance score, ingested raw, banded
-        # 75/50/30/15 by the one table all three share.
-        _wgi_bands = _bands_for("WGI_GOVERNANCE_SCORE")
-        for _, row in wgi_latest_df.iterrows():
-            _abs = float(row["value"])
-            _gov_score = score_from_bands(_abs, _wgi_bands)
-            cards.append({
-                "title": row["name"].split(" - WGI")[0] + " (WGI)",
-                "value": f"{_abs:.1f} / 100",
-                "sub": ((f"scores {_gov_score:.0f} \N{MIDDLE DOT} " if _gov_score is not None else "")
-                        + f"{pd.Timestamp(row['as_of_date']).year} \N{MIDDLE DOT} absolute score, "
-                        f"World Bank \N{MIDDLE DOT} "
-                        + ("half of the sovereign dimension" if row["code"] == "POLITICAL_STABILITY_WGI"
-                           else "half of the regulatory dimension")),
-                "tone": "score" if _gov_score is not None else "neutral",
-            })
-        # cards[0] is the score; the WGI indicators follow on their own row.
-        _score_strip(cards[:1])
-        _score_strip(cards[1:])
+        _score_strip([_dimension_cards(_or_inputs)[3] if _or_inputs is not None else
+                      {"title": "L \N{MIDDLE DOT} Regulatory", "value": "\N{EM DASH}",
+                       "sub": "no data", "tone": "input"}])
 
-        if wgi_latest_df.empty:
+        if not _wgi:
             st.caption("Governance indicators: not available for this country yet.")
         else:
-            wgi_history_df = run_query(
-                """
-                SELECT idef.name, qo.value, qo.as_of_date
-                FROM v_latest_quantitative_observations qo
-                JOIN source_indicator_mappings sim ON qo.source_indicator_mapping_id = sim.id
-                JOIN indicator_definitions idef ON sim.indicator_code = idef.code
-                WHERE sim.source_code = 'WORLD_BANK_WGI' AND qo.country_code = ?
-                ORDER BY qo.as_of_date ASC;
-                """,
-                (selected_country_code,)
-            )
-            if not wgi_history_df.empty:
+            _scored = [d for d in _wgi if d["code"] in WGI_SCORED]
+            _shown = [d for d in _wgi if d["code"] not in WGI_SCORED]
+            if _scored:
+                st.caption("**Scored** \N{EM DASH} "
+                           + "; ".join(f"{d['name']}: {WGI_SCORED[d['code']]}" for d in _scored))
+                _score_strip([_wgi_card(d) for d in _scored])
+            if _shown:
+                st.caption("**Shown, not scored** \N{EM DASH} the other World Bank "
+                           "dimensions. Adding any of them to the composite would move "
+                           "every market's score, so that is a methodology decision.")
+                _score_strip([_wgi_card(d) for d in _shown])
+
+            # ---- 2. THE MARGIN OF ERROR, IN ONE TABLE --------------------
+            _gov_df = pd.DataFrame([{
+                "Dimension": d["name"],
+                "Year": d["year"],
+                "Score (0-100)": round(d["score"], 1),
+                "90% range, low": None if d["lb"] is None else round(d["lb"], 1),
+                "90% range, high": None if d["ub"] is None else round(d["ub"], 1),
+                "Sources": d["sources"],
+                "Band score (1-5)": score_from_bands(d["score"], _wgi_bands),
+                "Change vs previous year": (None if d["change"] is None
+                                            else round(d["change"], 1)),
+                "Change is": _sig_text.get(d["significance"], ""),
+                "Role": WGI_SCORED.get(d["code"], "shown, not scored"),
+            } for d in _wgi])
+            st.dataframe(_gov_df, width="stretch", hide_index=True)
+            _download_table(_gov_df, f"{selected_country_code}_governance_wgi",
+                            "dl_governance", sheet_name="WGI")
+
+            # ---- 3. HISTORY ----------------------------------------------
+            # Dimension scores only: the interval and source-count series are
+            # detail, never lines of their own.
+            _hist = pd.DataFrame(_wgi_all_rows)
+            _hist = _hist[(_hist["category"] != "WGI detail")
+                          & _hist["code"].str.endswith("_WGI")]
+            if not _hist.empty:
                 fig_wgi = go.Figure()
-                for indicator_name, group in wgi_history_df.groupby("name"):
+                for d in _wgi:
+                    group = _hist[_hist["code"] == d["code"]]
                     fig_wgi.add_trace(go.Scatter(
                         x=pd.to_datetime(group["as_of_date"]).dt.year,
                         y=group["value"].astype(float),
                         mode="lines+markers",
-                        name=indicator_name.split(" - WGI")[0],
+                        name=d["name"] + ("" if d["code"] in WGI_SCORED else " (not scored)"),
+                        line=dict(dash="solid" if d["code"] in WGI_SCORED else "dot"),
                     ))
                 fig_wgi.update_layout(
                     title="WGI governance scores over time (0\N{EN DASH}100)",
@@ -4179,43 +4473,55 @@ elif page == "Country Risk Profile":
             st.markdown(
                 "**The score** is the regulatory dimension: the regulatory quality and rule of law "
                 "scores averaged and rounded down. Political stability is the other half "
-                "of the sovereign dimension, beside the sovereign rating.\n\n"
-                "**The WGI figures** are the World Bank's absolute governance scores, "
-                "0\N{EN DASH}100, read from its API and banded by the table below \N{EM DASH} "
-                "never drawn on the same axis as the 1\N{EN DASH}5 risk scores.")
+                "of the sovereign dimension, beside the sovereign rating. The other World "
+                "Bank dimensions are shown for context and do not move any score.\n\n"
+                "**The 90% range** is the World Bank's own margin of error: the true score "
+                "lies inside it with 90% confidence. **Sources** is how many data sources the "
+                "estimate rests on \N{EM DASH} fewer sources, wider range, weaker evidence.\n\n"
+                "**A change is significant** only when this year's range sits entirely above "
+                "(improvement) or entirely below (decline) last year's, which is the World "
+                "Bank's own test. A move inside overlapping ranges is reported as within the "
+                "margin of error, however large it looks.")
 
         with st.expander("About these indicators", expanded=False):
             st.markdown(
-                "**What each governance score means** \N{EM DASH} one table for political "
-                "stability, regulatory quality and rule of law, applied to the World Bank's "
-                "absolute 0\N{EN DASH}100 score\n\n"
-                + _band_table_markdown(_bands_for("WGI_GOVERNANCE_SCORE")))
+                "**What each governance score means** \N{EM DASH} one table, applied to the "
+                "World Bank's absolute 0\N{EN DASH}100 score of every dimension that scores\n\n"
+                + _band_table_markdown(_wgi_bands))
+            st.markdown(
+                "**Worldwide Governance Indicators** (World Bank). Six dimensions in three "
+                "groups, absolute 0\N{EN DASH}100 scale, higher is better. Definitions as "
+                "the World Bank's methodology paper gives them:\n\n"
+                "*How governments are selected, monitored and replaced*\n"
+                "• **Voice and Accountability** \N{EM DASH} citizens' ability to take part "
+                "in selecting their government, electoral integrity, access to information, "
+                "oversight bodies and the media.\n"
+                "• **Political Stability** \N{EM DASH} the likelihood of instability, or of "
+                "authority being challenged or changed by violent, coercive or unconstitutional "
+                "means.\n\n"
+                "*The government's capacity to make and carry out sound policy*\n"
+                "• **Government Effectiveness** \N{EM DASH} the quality of public services "
+                "and the civil service, of policy-making and its implementation, and the "
+                "credibility of the government's commitment to it.\n"
+                "• **Regulatory Quality** \N{EM DASH} the government's ability to design and "
+                "implement policies and regulations that promote private-sector development.\n\n"
+                "*Respect for the institutions that govern economic and social life*\n"
+                "• **Rule of Law** \N{EM DASH} whether agents respect and follow the rules: "
+                "contract enforcement, property rights, the police, courts, crime and violence.\n"
+                "• **Control of Corruption** \N{EM DASH} the use of public power for private "
+                "gain, petty and grand, and capture of the state by elites and private "
+                "interests.")
             st.markdown(
                 "**About the absolute score.** Since its 2025 revision the World Bank places "
                 "every country on a fixed 0\N{EN DASH}100 scale, anchored between two "
                 "constructed benchmark countries \N{EM DASH} the best and worst possible \N{EM DASH} "
-                "so a score reflects a country's level of governance and can be compared across "
-                "countries and years. No real economy reaches the worst benchmark, so scores near "
-                "the bottom of the scale do not occur in practice.")
-            st.markdown(
-                "**Worldwide Governance Indicators** (World Bank), on the absolute "
-                "0\u2013100 governance-score scale \u2014 higher is better.\n\n"
-                "\u2022 **Regulatory Quality** \u2014 perceptions of the government's ability "
-                "to formulate and implement sound policies and regulations that permit "
-                "and promote private sector development.\n"
-                "\u2022 **Rule of Law** \u2014 confidence in and abidance by the rules of "
-                "society: contract enforcement, property rights, the police and "
-                "courts.\n"
-                "\u2022 **Political Stability and Absence of Violence** \u2014 likelihood of "
-                "political instability or politically motivated violence.\n\n"
-                "**NOT a percentile.** The World Bank retired the percentile-rank codes "
-                "in its 2025 methodology revision and replaced them with absolute "
-                "scores over the same 0\u2013100 range \u2014 a different scale that happens "
-                "to look identical. These are ingested for reference and are not yet "
-                "scored: the register's REGULATORY_RISK bands are keyed to qualitative "
-                "labels, and feeding an absolute score into a label table would match "
-                "the wrong row."
-            )
+                "so a score can be compared across countries and years. It is NOT a "
+                "percentile: the percentile ranks were retired in that revision. History has "
+                "been recalculated on the new method, so earlier years are comparable.\n\n"
+                "**The World Bank reports the six separately and does not combine them** into "
+                "one index: many of its sources feed more than one dimension, so an average "
+                "partly counts the same evidence twice. Worth keeping in mind before adding "
+                "more of them to a composite.")
 
     # ---- Expropriation: flag AND events, one section ----------------------
     # One subject: the events are the evidence, the flag is the assertion
@@ -4293,7 +4599,7 @@ elif page == "Country Risk Profile":
                     f"{'Yes' if suggested_flag else 'No'}. That is legitimate \N{EM DASH} an "
                     "officer may know something the event log does not \N{EM DASH} and "
                     "saving a flag that disagrees asks for the reason, which is kept "
-                    "with it in the Change Log."
+                    "with it in Old Edits."
                 )
             # The stored note is no longer printed here: it carried the
             # workbook transcription text. It remains on the record and in
@@ -4582,17 +4888,57 @@ elif page == "Country Risk Profile":
 
         # ---- 3. SOURCES, AND THE PROMPT TO RE-CHECK THEM -----------------
         if _sources:
-            _src_df = pd.DataFrame([
-                {"What it supports": s["supports"], "Source": s["source"],
-                 "Date": s["source_date"], "URL": s["url"],
-                 "Scope": s["scope"]} for s in _sources])
+            # Each citation beside its latest link check [2026-12-12] -
+            # backend/source_verification.py. Nothing here changes a citation
+            # or an answer; it says whether the source still opens and still
+            # mentions what is cited.
+            _vconn = get_db_connection()
+            try:
+                _checks = latest_source_checks(_vconn)
+            finally:
+                _vconn.close()
+            _rows_src = []
+            for s in _sources:
+                _ck = _checks.get(((s["url"] or "").strip(), s["supports"] or ""))
+                _rows_src.append({
+                    "What it supports": s["supports"], "Source": s["source"],
+                    "Date": s["source_date"], "URL": s["url"],
+                    "Link": (SOURCE_LINK_LABELS.get(_ck["link_status"], _ck["link_status"])
+                             if _ck else "not checked yet"),
+                    "Page mentions": (source_content_label(_ck["content_status"],
+                                                           _ck["terms"], _ck["terms_found"])
+                                      if _ck else ""),
+                    "Checked": (str(_ck["checked_at"])[:10] if _ck else ""),
+                    "Archived copy": (_ck["archive_url"] if _ck and has_value(_ck["archive_url"])
+                                      else None),
+                    "Note": (_ck["note"] if _ck and has_value(_ck["note"]) else ""),
+                    "Scope": s["scope"]})
+            _src_df = pd.DataFrame(_rows_src)
+            _gone = [r for r in _rows_src if r["Link"] in (
+                SOURCE_LINK_LABELS["MISSING"], SOURCE_LINK_LABELS["UNREACHABLE"])]
+            if _gone:
+                st.warning(
+                    f"**{len(_gone)} of the {len(_rows_src)} sources behind this assessment "
+                    "no longer open:** "
+                    + "; ".join(f"{r['Source']} ({r['What it supports']})" for r in _gone)
+                    + ". Where the Wayback Machine holds a copy, it is linked in the sources "
+                    "table below. The assessment and its score are unchanged \N{EM DASH} "
+                    "whether they still stand is your judgement.")
             with st.expander(f"Sources behind this assessment ({len(_sources)})",
-                             expanded=False):
+                             expanded=bool(_gone)):
                 _download_table(_src_df, f"repatriation_sources_{selected_country_code}",
                                 f"dl_repat_src_{selected_country_code}",
                                 sheet_name="Sources")
                 st.dataframe(_src_df, width="stretch", hide_index=True,
-                             column_config={"URL": st.column_config.LinkColumn()})
+                             column_config={"URL": st.column_config.LinkColumn(),
+                                            "Archived copy": st.column_config.LinkColumn()})
+                st.caption(
+                    "**Link** is what the address did at the last check. **Page mentions** "
+                    "is whether the page contains the figures, decree numbers and acronyms "
+                    "the citation quotes \N{EM DASH} it shows the page mentions them, not "
+                    "that they support the score. Sites that refuse automated checks, or "
+                    "whose robots.txt does not permit them, are marked for a manual look. "
+                    "The check runs from **Data Ingestion Audit**.")
 
         with st.expander("Check this market for changes \N{EM DASH} prompt to copy",
                          expanded=False):
@@ -4682,7 +5028,7 @@ elif page == "Country Risk Profile":
                 st.rerun()
             st.caption(
                 "Edit opens the form on the current answers and the current basis. Every "
-                "revision is an entry on the Change Log and can be undone there.")
+                "revision is an entry in Old Edits and can be undone there.")
 
         # The rubric entry that used to sit here is gone [user, 2026-09-28]:
         # dimension K is the repatriation assessment's score, and a second form
@@ -4714,7 +5060,7 @@ elif page == "Country Risk Profile":
                 "**Evidence** is the exchange-arrangements section of the market's most "
                 "recent IMF Article IV staff report, its own monetary authority, and "
                 "corroborating sources \N{EM DASH} all listed above with their dates. Every "
-                "revision is an entry on the Change Log and can be undone there.")
+                "revision is an entry in Old Edits and can be undone there.")
 
     # ---- Edit any indicator ----------------------------------------------
     #
@@ -4838,119 +5184,330 @@ elif page == "Country Risk Profile":
 
 elif page == "Signals":
     st.title("🚦 Signals")
-
-    # ---- Signals ---------------------------------------------------------
-    #
-    # [user, 2026-09-28] "if an extraction is done and one indicator
-    # deteriorated or improved significantly the analyst will be aware of it."
-    #
-    # So this sits ABOVE the history, and answers one question: what moved, and
-    # is that good or bad news. Red is a deterioration, green an improvement,
-    # and which is which is the indicator's own business - reserves falling is
-    # bad, an exchange rate rising is bad, a governance score rising is good.
-    #
-    # Every threshold is seed data (signal_rules), computed fresh on each load:
-    # nothing is stored, so a signal disappears by itself when the next
-    # observation makes it untrue.
-    _country_row_sig = countries_df[countries_df["iso_code"] == selected_country_code]
-    _country_name_for_signals = (_country_row_sig["name"].values[0]
-                                 if not _country_row_sig.empty else selected_country_code)
+    # [user, 2026-12-12] Every market, graded. After a refresh the analyst sees
+    # every deterioration and every improvement in the register, Critical
+    # first, and filters down to a market from there - not one market at a time.
+    # Grading: backend/severity.py; thresholds: seed (methodology_parameters,
+    # signal_rules). Computed fresh on every load, never stored, so a signal
+    # disappears by itself when the next observation makes it untrue.
     _sig_defs = run_query("SELECT code, name FROM indicator_definitions;")
     _sig_names = dict(zip(_sig_defs["code"], _sig_defs["name"]))
     _sig_sources = run_query("SELECT code, name FROM data_sources;")
     _sig_source_names = dict(zip(_sig_sources["code"], _sig_sources["name"]))
+    _name_of = dict(zip(countries_df["iso_code"], countries_df["name"]))
+    _TIER_LABEL = {SEV_CRITICAL: "Critical", SEV_MATERIAL: "Material", SEV_MINOR: "Minor"}
+    _TIER_ICON = {SEV_CRITICAL: "\N{LARGE RED SQUARE}", SEV_MATERIAL: "\N{LARGE ORANGE SQUARE}",
+                  SEV_MINOR: "\N{WHITE LARGE SQUARE}"}
+
+    _sconn = get_db_connection()
+    try:
+        _stamps = snapshot_stamps(_sconn, selected_methodology)
+        _sev_params = severity_params(_sconn, selected_methodology)
+        _notches = rating_notch_map(_sconn)
+        # Closed quarters only, newest first: the running quarter's row is the
+        # latest calculation itself.
+        _quarters = sorted((q for q in stored_quarters(_sconn, selected_methodology)
+                            if q != recent_quarters(datetime.date.today(), 1)[0]["key"]),
+                           reverse=True)
+        _sig_rules = signal_rules(_sconn)
+    finally:
+        _sconn.close()
+
+    # ---- Filters, shared by both lists -----------------------------------
+    _f1, _f2, _f3 = st.columns([3, 2, 2])
+    _markets = _f1.multiselect(
+        "Markets", options=list(countries_df["iso_code"]), format_func=_country_label,
+        placeholder="All markets", key="sig_markets")
+    _tiers = _f2.multiselect(
+        "Tiers", options=[SEV_CRITICAL, SEV_MATERIAL, SEV_MINOR],
+        default=[SEV_CRITICAL, SEV_MATERIAL], format_func=lambda t: _TIER_LABEL[t],
+        key="sig_tiers")
+    _direction = _f3.radio("Direction", ["Both", "Deteriorations", "Improvements"],
+                           horizontal=True, key="sig_direction")
+
+    def _keep(iso, tier, worse):
+        # `iso` is a tuple for a currency-union row: kept when any member is.
+        members = iso if isinstance(iso, tuple) else (iso,)
+        return ((not _markets or any(m in _markets for m in members))
+                and (tier in _tiers)
+                and (_direction == "Both"
+                     or (_direction == "Deteriorations" and worse)
+                     or (_direction == "Improvements" and not worse)))
+
+    # ---- 1. SINCE THE LAST REFRESH -----------------------------------------
+    st.subheader("Since the last refresh \N{EM DASH} what the scores did")
+    _modes = ["The previous refresh"] + [f"End of {q[:4]} Q{q[-1]}" for q in _quarters]
+    _mode = st.selectbox("Compare the latest calculation with", _modes, key="sig_compare")
+    _changes, _compare_note = [], ""
+    if not _stamps:
+        st.info("No calculation has been recorded yet. Run **Refresh all sources and "
+                "recalculate** on Data Ingestion Audit.")
+    else:
+        _rconn = get_db_connection()
+        try:
+            _after = read_snapshot(_rconn, selected_methodology, _stamps[0])
+            if _mode == "The previous refresh":
+                if len(_stamps) < 2:
+                    _before = None
+                    st.info(
+                        f"**One calculation recorded so far** ({_stamps[0][:16].replace('T', ' ')} "
+                        "UTC). This list fills in after the next refresh; meanwhile, compare "
+                        "with the end of a quarter above.")
+                else:
+                    _before = read_snapshot(_rconn, selected_methodology, _stamps[1])
+                    _before_day = _stamps[1][:10]
+                    _compare_note = (f"{_stamps[1][:16].replace('T', ' ')} \N{RIGHTWARDS ARROW} "
+                                     f"{_stamps[0][:16].replace('T', ' ')} UTC")
+            else:
+                _q = _quarters[_modes.index(_mode) - 1]
+                _before = read_quarter_as_snapshot(_rconn, selected_methodology, _q)
+                _qe = _rconn.execute(
+                    "SELECT MAX(quarter_end) FROM quarterly_scores WHERE quarter = ?;",
+                    (_q,)).fetchone()
+                _before_day = str(_qe[0])[:10] if _qe and _qe[0] else _stamps[0][:10]
+                _compare_note = (f"end of {_q[:4]} Q{_q[-1]} \N{RIGHTWARDS ARROW} latest "
+                                 f"calculation ({_stamps[0][:16].replace('T', ' ')} UTC). A "
+                                 "stored quarter carries no appetite tier, so tier changes "
+                                 "are not judged against it.")
+            # What each agency ACTUALLY did between the two dates - ratings are
+            # graded on these, never on the selection switching agency.
+            _actions = (rating_actions_between(_rconn, _before_day, _stamps[0][:10])
+                        if _before is not None else {})
+        finally:
+            _rconn.close()
+        _method_effects = []
+        if _before is not None:
+            _rsconn = get_db_connection()
+            try:
+                _before, _method_effects = restate_snapshots(
+                    _rsconn, selected_methodology, _before, _after)
+            finally:
+                _rsconn.close()
+            _changes = compare_snapshots(_before, _after, _sev_params, _notches,
+                                         actions=_actions)
+
+    def _fmt_input(v):
+        """2.2517553536096413 -> 2.25; 3.0 -> 3; text and missing as they are."""
+        if v is None or not has_value(v):
+            return "none"
+        if isinstance(v, (int, float)):
+            return f"{v:.0f}" if float(v).is_integer() else f"{v:.2f}"
+        return str(v)
+
+    if _changes:
+        _counts = severity_summary(_changes)
+        _score_strip([
+            {"title": "Critical", "value": str(_counts[SEV_CRITICAL]),
+             "sub": "escalate now", "tone": "input"},
+            {"title": "Material", "value": str(_counts[SEV_MATERIAL]),
+             "sub": "review this cycle", "tone": "review"},
+            {"title": "Minor", "value": str(_counts[SEV_MINOR]),
+             "sub": "inputs moved, no score changed", "tone": "neutral"},
+        ])
+        st.caption(_compare_note)
+        _data = [c for c in _changes if c["attribution"] == "data"
+                 and _keep(c["iso"], c["severity"], c["direction"] == "deterioration")]
+        if not _data:
+            st.success("No market matches these filters.")
+        else:
+            _chg_df = pd.DataFrame([{
+                "": ("\N{LARGE RED CIRCLE}" if c["direction"] == "deterioration"
+                     else "\N{LARGE GREEN CIRCLE}" if c["direction"] == "improvement"
+                     else "\N{WHITE CIRCLE}"),
+                "Tier": f"{_TIER_ICON[c['severity']]} {_TIER_LABEL[c['severity']]}",
+                "Market": _name_of.get(c["iso"], c["iso"]),
+                "Composite": ("" if c["composite_before"] is None and c["composite_after"] is None
+                              else f"{c['composite_before']} \N{RIGHTWARDS ARROW} "
+                                   f"{c['composite_after']}"),
+                "Band": (f"{c['band_before']} \N{RIGHTWARDS ARROW} {c['band_after']}"
+                         if c["band_before"] != c["band_after"] else (c["band_after"] or "")),
+                "Why this tier": "; ".join(c["reasons"]),
+                "Inputs that moved": "; ".join(
+                    f"{i['label']}: {_fmt_input(i['before'])} \N{RIGHTWARDS ARROW} "
+                    f"{_fmt_input(i['after'])}"
+                    for i in c["inputs"]),
+            } for c in _data])
+            st.dataframe(_chg_df, width="stretch", hide_index=True,
+                         column_config={"": st.column_config.TextColumn(width="small"),
+                                        "Why this tier": st.column_config.TextColumn(width="large"),
+                                        "Inputs that moved": st.column_config.TextColumn(width="large")})
+            _download_table(_chg_df, "signals_score_changes", "dl_sig_changes",
+                            sheet_name="Score changes")
+        if _method_effects:
+            st.info(
+                f"**{len(_method_effects)} market(s) changed scoring configuration** between "
+                "the two calculations. Above, each is graded on its earlier data RE-SCORED "
+                "under its new configuration \N{EM DASH} what happened in the country. "
+                "What the configuration change alone moved:")
+            st.dataframe(pd.DataFrame([{
+                "Market": _name_of.get(m["iso"], m["iso"]),
+                "Configuration": f"{m['configuration_before']} \N{RIGHTWARDS ARROW} "
+                                 f"{m['configuration_after']}",
+                "Composite, same data": f"{m['composite_before']} \N{RIGHTWARDS ARROW} "
+                                        f"{m['restated']}",
+                "Band, same data": f"{m['band_before']} \N{RIGHTWARDS ARROW} {m['band_restated']}"}
+                for m in _method_effects]), width="stretch", hide_index=True)
+        _method = [c for c in _changes if c["attribution"] == "configuration"]
+        if _method:
+            st.warning(
+                f"**{len(_method)} market(s) moved because the scoring configuration changed**, "
+                "not because anything happened in the country. They are kept apart from the "
+                "alerts above: a reweighting is a method effect.")
+            st.dataframe(pd.DataFrame([{
+                "Market": _name_of.get(c["iso"], c["iso"]),
+                "Composite": f"{c['composite_before']} \N{RIGHTWARDS ARROW} {c['composite_after']}",
+                "Band": f"{c['band_before']} \N{RIGHTWARDS ARROW} {c['band_after']}"}
+                for c in _method]), width="stretch", hide_index=True)
+    elif _stamps and _before is not None:
+        st.success("No score or scored input changed between the two calculations.")
+
+    # ---- 2. INDICATOR ALERTS, EVERY MARKET ----------------------------------
+    st.subheader("Indicator alerts \N{EM DASH} what the data did")
+    _all_sig = _signals_all()
+    # Pooled reserves move together: two or more members of one reserve pool
+    # (BCEAO, BEAC) raising a reserve-cover alert are ONE union row.
+    _pool_df = run_query("SELECT iso_code, reserves_pool FROM countries;")
+    _pool_of = {i: p for i, p in zip(_pool_df["iso_code"], _pool_df["reserves_pool"])
+                if has_value(p)}
+    _flat = group_pooled_alerts(
+        [(iso, s) for iso, sigs in _all_sig.items() for s in sigs], _pool_of,
+        {code: r.get("concept") for code, r in _sig_rules.items()})
+    _UNION = {"BCEAO": "WAEMU (BCEAO)", "BEAC": "CEMAC (BEAC)"}
+
+    def _market_label(key):
+        if isinstance(key, tuple):
+            pool = _pool_of.get(key[0])
+            return (f"{_UNION.get(pool, pool)} \N{MIDDLE DOT} "
+                    + ", ".join(sorted(_name_of.get(i, i) for i in key)))
+        return _name_of.get(key, key)
+    _sig_counts_all = {t: sum(1 for _, s in _flat if s.get("severity") == t)
+                       for t in (SEV_CRITICAL, SEV_MATERIAL, SEV_MINOR)}
+    st.caption(
+        f"Across the register: **{_sig_counts_all[SEV_CRITICAL]}** Critical, "
+        f"**{_sig_counts_all[SEV_MATERIAL]}** Material, **{_sig_counts_all[SEV_MINOR]}** "
+        "Minor. Each indicator is compared with its own value one window earlier "
+        "(**What raises an alert**, below).")
+    _shown = sorted(((iso, s) for iso, s in _flat
+                     if _keep(iso, s.get("severity"), s["verdict"] == "RED")),
+                    key=lambda t: ({SEV_CRITICAL: 0, SEV_MATERIAL: 1}.get(t[1].get("severity"), 2),
+                                   t[1]["verdict"] != "RED", _market_label(t[0])))
+    if not _shown:
+        st.success("No indicator alert matches these filters.")
+    else:
+        _sig_df = pd.DataFrame([{
+            "": "\N{LARGE RED CIRCLE}" if s["verdict"] == "RED" else "\N{LARGE GREEN CIRCLE}",
+            "Tier": (f"{_TIER_ICON.get(s.get('severity'), '')} "
+                     f"{_TIER_LABEL.get(s.get('severity'), '')}"),
+            "Market": _market_label(iso),
+            "Indicator": s["name"],
+            "What moved": ("; ".join(f"{_name_of.get(m, m)} {h}"
+                                     for m, h, _t in s.get("member_moves") or [])
+                           or s["headline"]),
+            "Why this tier": "; ".join(s.get("severity_reasons") or []),
+            # Other sources of the same concept, folded into this row
+            # (signal_rules.concept) - the scored figure leads.
+            "Also seen in": "; ".join(
+                f"{_sig_source_names.get(a.get('source'), a.get('source') or '')}: "
+                f"{a.get('headline') or ''}" for a in (s.get("also") or [])),
+            "Role": "Scored" if s.get("role") == "scored" else "Context",
+            "Source": _sig_source_names.get(s.get("source"), s.get("source") or ""),
+            "New": "Yes" if s.get("new") else ""}
+            for iso, s in _shown])
+        st.dataframe(_sig_df, width="stretch", hide_index=True,
+                     column_config={"": st.column_config.TextColumn(width="small"),
+                                    "What moved": st.column_config.TextColumn(width="large"),
+                                    "Why this tier": st.column_config.TextColumn(width="large")})
+        _download_table(_sig_df, "signals_indicators", "dl_sig_indicators",
+                        sheet_name="Indicator alerts",
+                        label="Download these alerts as Excel")
+        st.caption(
+            "Red is a deterioration, green an improvement \N{EM DASH} which is which is the "
+            "indicator's own business. **New** marks a value that reached the register in the "
+            f"last {SIGNAL_NEW_DAYS} days.")
+
+    # ---- 3. HOW ALERTS ARE GRADED ------------------------------------------
+    with st.expander("How alerts are graded \N{EM DASH} Critical, Material, Minor",
+                     expanded=False):
+        _p = _sev_params
+        st.markdown(
+            "Every change is judged on **two separate questions**, the way a risk matrix "
+            "crosses impact with likelihood:\n\n"
+            "1. **Materiality \N{EM DASH} does it matter?** Does it change a decision (the "
+            "composite's band, the appetite tier, a dimension score), or cross a threshold "
+            "the literature recognises?\n"
+            "2. **Significance \N{EM DASH} is it real?** Is the move larger than the "
+            "indicator's own normal variation, or outside the World Bank's margin of error?\n\n"
+            "The three tiers follow the traffic-light structure used for key risk indicators: "
+            "within appetite, act and escalate to management, escalate to the top.")
+        st.markdown(
+            "**\N{LARGE RED SQUARE} Critical \N{EM DASH} escalate now**\n"
+            "- the composite's **band** or the **appetite tier** changes \N{EM DASH} that "
+            "changes what needs committee pre-approval;\n"
+            f"- the composite moves by **{_p.get('SEVERITY_COMPOSITE_CRITICAL', 0):g} or more** "
+            "in one refresh, as displayed (one decimal);\n"
+            f"- a **currency crash** (Frankel & Rose): a depreciation against the USD of at "
+            f"least {_p.get('CURRENCY_CRASH_PCT', 0):g}% over twelve months that is also at "
+            f"least {_p.get('CURRENCY_CRASH_ACCELERATION_PP', 0):g} points faster than the "
+            "twelve months before;\n"
+            f"- **reserve cover crosses {_p.get('RESERVES_CRITICAL_MONTHS', 0):g} months** of "
+            "imports \N{EM DASH} the IMF's long-standing rule of thumb, which the IMF itself "
+            "notes is too lenient for pegged regimes \N{EM DASH} with a move that is itself "
+            "unusual;\n"
+            f"- a **rating action of {_p.get('RATING_CRITICAL_NOTCHES', 0):g} notches or more**, "
+            "or into or out of distress (CCC+ / Caa1 or below), or a default;\n"
+            "- a **valid expropriation flag** is set.")
+        st.markdown(
+            "**\N{LARGE ORANGE SQUARE} Material \N{EM DASH} review this cycle**\n"
+            "- a **dimension score** moves;\n"
+            f"- an indicator moves **more than {_p.get('SEVERITY_ROBUST_Z_MATERIAL', 0):g} times "
+            "its typical move** over the same window. *Typical* is measured from that "
+            "indicator's own history: 1.4826 \N{MULTIPLICATION SIGN} the median absolute "
+            "deviation of its past moves \N{EM DASH} a standard deviation that a few past "
+            f"crises cannot inflate. At least {_p.get('SEVERITY_MIN_HISTORY', 0):g} past moves "
+            "are needed; with fewer, a move is not called unusual;\n"
+            "- a **governance score** change outside the World Bank's 90% intervals (the two "
+            "years' ranges do not overlap) \N{EM DASH} the World Bank's own test;\n"
+            "- a **one-notch** rating action;\n"
+            "- a recognised level crossed by a move that is itself within normal variation "
+            "\N{EM DASH} a breach is never filed as Minor.")
+        st.markdown(
+            "**\N{WHITE LARGE SQUARE} Minor \N{EM DASH} for information**\n"
+            "- an indicator passed its alert threshold, but the move is within its normal "
+            "range or margin of error and no score changed.")
+        st.markdown(
+            "**Two things to know.**\n"
+            "- *Rounding.* One dimension point moves the unrounded composite by exactly 0.25. "
+            "Displayed to one decimal that reads as 0.2 or 0.3 depending on where it started "
+            "(2.75 \N{RIGHTWARDS ARROW} 2.5 reads 2.8 \N{RIGHTWARDS ARROW} 2.5; 3.25 "
+            "\N{RIGHTWARDS ARROW} 3.5 reads 3.3 \N{RIGHTWARDS ARROW} 3.5), so with the "
+            "threshold on the displayed composite some single-point moves are Critical and "
+            "some Material.\n"
+            "- *A change of scoring configuration is not an alert.* When the indicators or "
+            "weights used for scoring change, scores move without anything happening in the "
+            "country; those markets are listed apart, as a method effect.")
+        st.markdown(
+            "**References.** "
+            "[Key risk indicator thresholds and escalation (Umbrex)]"
+            "(https://umbrex.com/resources/frameworks/risk-management-frameworks/key-risk-indicator-framework/) "
+            "\N{MIDDLE DOT} [Currency crash definition \N{EM DASH} Frankel, IMF Staff Papers 2005]"
+            "(https://www.imf.org/external/pubs/ft/staffp/2005/02/pdf/frankel.pdf) "
+            "\N{MIDDLE DOT} [Currency crises, Reserve Bank of Australia RDP 2002-08]"
+            "(https://www.rba.gov.au/publications/rdp/2002/2002-08/some-characteristics-of-currency-crises.html) "
+            "\N{MIDDLE DOT} [IMF: assessing the need for foreign currency reserves]"
+            "(https://www.imf.org/en/news/articles/2015/09/28/04/53/sopol040711b) "
+            "\N{MIDDLE DOT} [IMF: reserve adequacy in low-income countries]"
+            "(https://www.imf.org/en/publications/occasional-papers/issues/2016/12/31/assessing-reserve-adequacy-in-low-income-countries-26062/index.md) "
+            "\N{MIDDLE DOT} [World Bank WGI 2026 methodology (significance test)]"
+            "(https://www.worldbank.org/content/dam/sites/govindicators/doc/The%20Worldwide%20Governance%20Indicators%202026%20Methodology.pdf)")
+        st.caption("Every threshold above is read from the seed (`methodology_parameters`, "
+                   "`signal_rules`), so changing one is a seed edit, never a code change.")
+
+    # ---- 4. WHAT RAISES AN INDICATOR ALERT ---------------------------------
     # The unit each banded indicator is measured in, for the band tables below.
     _band_units = {"RESERVES_MONTHS_IMPORT": "months", "INFLATION": "%",
                    "GDP_GROWTH": "%", "POLITICAL_STABILITY_WGI": "",
                    "REGULATORY_QUALITY_WGI": "", "RULE_OF_LAW_WGI": ""}
-    _sig_conn = get_db_connection()
-    try:
-        _signals = signals_for(_sig_conn, selected_country_code)
-        _sig_rules = signal_rules(_sig_conn)
-        _last_run = run_query(
-            "SELECT MAX(retrieved_at) AS t FROM ingestion_runs WHERE status = 'SUCCESS';")
-    finally:
-        _sig_conn.close()
-    _sig_counts = signal_summary(_signals)
-    _last_run_at = (str(_last_run["t"].iloc[0])[:10]
-                    if not _last_run.empty and _last_run["t"].iloc[0] else None)
-
-    st.subheader(f"Signals \N{EM DASH} {_country_name_for_signals}")
-    _score_strip([
-        # The colour names the CATEGORY, not the count [user, 2026-09-28]: the
-        # deteriorations card is red whether it holds three or none, because it
-        # is the bad-news box. Colouring an empty red box green read as "this
-        # market is fine" in the same place a red box would say the opposite.
-        {"title": "Deteriorated", "value": str(_sig_counts["red"]),
-         "sub": ("moves that make this market riskier" if _sig_counts["red"]
-                 else "nothing has moved for the worse"),
-         "tone": "input"},
-        {"title": "Improved", "value": str(_sig_counts["green"]),
-         "sub": ("moves in the market's favour" if _sig_counts["green"]
-                 else "nothing has moved for the better"),
-         "tone": "ok"},
-        {"title": "From the latest extraction", "value": str(_sig_counts["new"]),
-         "sub": (f"arrived in the last {SIGNAL_NEW_DAYS} days"
-                 + (f" \N{MIDDLE DOT} last successful run {_last_run_at}"
-                    if _last_run_at else "")),
-         "tone": "review" if _sig_counts["new"] else "neutral"},
-        {"title": "On the score", "value": str(_sig_counts["scored"]),
-         "sub": "signals on an indicator the composite is built from",
-         "tone": "score" if _sig_counts["scored"] else "neutral"},
-    ])
-
-    if not _signals:
-        st.success(
-            "**No signal.** Nothing this market publishes has moved past its "
-            "threshold, and no scoring band has changed. The thresholds are in "
-            "**What raises a signal** below.")
-    else:
-        _sf1, _sf2 = st.columns([2, 2])
-        with _sf1:
-            _sig_filter = st.radio(
-                "Show", ["Everything", "Deteriorations only", "Improvements only"],
-                horizontal=True, key=f"sigfilter_{selected_country_code}")
-        with _sf2:
-            _scored_only = st.checkbox(
-                "Only indicators the composite is built from",
-                key=f"sigscored_{selected_country_code}")
-
-        _shown = [s for s in _signals
-                  if (_sig_filter == "Everything"
-                      or (_sig_filter == "Deteriorations only" and s["verdict"] == "RED")
-                      or (_sig_filter == "Improvements only" and s["verdict"] == "GREEN"))
-                  and (not _scored_only or s.get("role") == "scored")]
-
-        if not _shown:
-            st.info("No signal matches that filter.")
-        else:
-            _sig_df = pd.DataFrame([
-                {"": "\N{LARGE RED CIRCLE}" if s["verdict"] == "RED"
-                     else "\N{LARGE GREEN CIRCLE}",
-                 "Indicator": s["name"],
-                 "What moved": s["headline"],
-                 "Now": ("" if s.get("latest") is None
-                         else f"{s['latest']:,.2f}".rstrip("0").rstrip(".")),
-                 "Role": "Scored" if s.get("role") == "scored" else "Context",
-                 "Source": _sig_source_names.get(s.get("source"), s.get("source") or ""),
-                 "New": "Yes" if s.get("new") else ""}
-                for s in _shown])
-            _download_table(_sig_df, f"signals_{selected_country_code}",
-                            f"dl_signals_{selected_country_code}",
-                            sheet_name="Signals",
-                            label="Download these signals as Excel")
-            st.dataframe(_sig_df, width="stretch", hide_index=True,
-                         column_config={"": st.column_config.TextColumn(width="small"),
-                                        "What moved": st.column_config.TextColumn(width="large")})
-            st.caption(
-                "**What moved** is the change and the two dates compared; a band change is "
-                "named where one happened, because that is the move that changes the score. "
-                "**New** marks a value that reached the register in the last "
-                f"{SIGNAL_NEW_DAYS} days \N{EM DASH} what the latest extraction brought.")
-
-    with st.expander("What raises a signal", expanded=False):
-        # The rules as they are seeded, for the indicators this market has.
-        _shown_codes = {s["indicator_code"] for s in _signals}
+    with st.expander("What raises an indicator alert", expanded=False):
         _rules_df = pd.DataFrame([
             {"Indicator": _sig_names.get(code, code),
              "Good direction": "higher" if rule["direction"] == "UP_GOOD" else "lower",
@@ -4962,8 +5519,12 @@ elif page == "Signals":
                              else f"{rule['green_move']:g}"
                                   + ("%" if rule["measure"] == "PCT" else "")),
              "Band change alerts": "yes" if rule["watch_bands"] else "no",
+             "Is it real?": ("World Bank 90% intervals"
+                             if rule.get("significance_test") == "WGI_INTERVAL"
+                             else "twice its typical move"),
+             "Critical level": ("" if rule.get("critical_level") is None
+                                else f"{rule['critical_level']:g}"),
              "Role": "Scored" if rule["role"] == "scored" else "Context",
-             "Signalling now": "yes" if code in _shown_codes else "",
              "Why this size": rule["note"] or ""}
             for code, rule in sorted(_sig_rules.items(),
                                      key=lambda kv: (kv[1]["role"] != "scored",
@@ -4971,19 +5532,12 @@ elif page == "Signals":
         st.dataframe(_rules_df, width="stretch", hide_index=True,
                      column_config={"Why this size": st.column_config.TextColumn(width="large")})
         st.caption(
-            "Every threshold above is a row in `signal_rules` in the seed, so changing one "
-            "is a seed edit rather than a code change. A signal is raised when the move "
-            "passes the threshold OR when it crosses a scoring band; the comparison is "
-            "against the value the register held that many days earlier, and where no "
-            "value exists that far back there is no signal rather than a comparison with "
-            "whatever happens to be nearest. A series whose own newest value is older than "
-            "its window has stopped publishing: that is reported on the register's worklist "
-            "as missing data, never here as a move.")
-
-        # WHAT THE BANDS ARE. A row reading "band 4 -> 2" is unreadable without
-        # the boundaries, and they were three pages away on the methodology
-        # panel. Rendered from the seeded band tables, so they cannot disagree
-        # with the score that produced the signal.
+            "Every row is in `signal_rules` in the seed. An alert is raised when the move "
+            "passes the threshold OR crosses a scoring band; its TIER is then set by the "
+            "grading above. The comparison is against the value one window earlier, and "
+            "where none exists that far back there is no alert. A series whose newest value "
+            "is older than its window has stopped publishing: that is reported on the "
+            "register's worklist as missing data, never here as a move.")
         _band_codes = []
         for code, rule in _sig_rules.items():
             if not rule["watch_bands"]:
@@ -5006,11 +5560,7 @@ elif page == "Signals":
             st.caption(
                 "5 is always the lowest risk. Intervals include their lower value and "
                 "exclude their upper one, so a figure on a boundary belongs to the higher "
-                "band \N{EM DASH} the same rule the composite is scored with. The three "
-                "governance scores share one table, which is why a crossing means the same "
-                "thing whichever of them moved.")
-
-
+                "band \N{EM DASH} the same rule the composite is scored with.")
 
 elif page == "History":
     st.title("🗂 History")
@@ -5142,17 +5692,10 @@ elif page == "History":
             "Blank means the register held no composite for that market in that "
             "quarter \N{EM DASH} a dimension it could not score \N{EM DASH} never a zero.")
 
-elif page == "Change Log":
-    st.title("\N{CLIPBOARD} Change Log")
-
-    log_country = st.selectbox(
-        "Country",
-        options=list(countries_df["iso_code"]),
-        format_func=lambda x: countries_df[countries_df["iso_code"] == x]["name"].values[0],
-        index=(list(countries_df["iso_code"]).index(selected_country_code)
-               if selected_country_code in list(countries_df["iso_code"]) else 0),
-        key="changelog_country",
-    )
+elif page == "Old Edits":
+    st.title("\N{CLIPBOARD} Old Edits")
+    _country_picker("pick_country_old_edits")
+    log_country = selected_country_code
     st.caption(
         "Everything an analyst has entered for this market. Undo restores whatever "
         "the entry replaced \N{EM DASH} it does not delete the record that the entry was made."
@@ -5182,6 +5725,15 @@ elif page == "Change Log":
                    NULL AS old_value, notes AS reason, created_by AS who,
                    voided_at, voided_by
             FROM expropriation_flags WHERE country_code = ?{void_clause}
+        """),
+        ("Scoring configuration", "configuration_assignments", f"""
+            SELECT a.id, a.created_at, 'SCORING_CONFIGURATION' AS subject, a.as_of_date,
+                   COALESCE(c.name, '{CONFIG_DEFAULT_NAME}') AS new_value,
+                   NULL AS old_value, a.reason AS reason, a.created_by AS who,
+                   a.voided_at, a.voided_by
+            FROM configuration_assignments a
+            LEFT JOIN scoring_configurations c ON c.id = a.configuration_id
+            WHERE a.country_code = ?{void_clause.replace("voided_at", "a.voided_at")}
         """),
         ("Expropriation event", "expropriation_events", f"""
             SELECT id, created_at, 'EXPROPRIATION_EVENT' AS subject,
@@ -5239,6 +5791,9 @@ elif page == "Change Log":
                                  .strftime("%Y-%m-%dT%H:%M:%S.%f")[:-3] + "Z",
                                  ANALYST_ID, e["id"]),
                             )
+                            if e["table"] == "configuration_assignments":
+                                # The scores move with the configuration.
+                                _recalculate_and_snapshot()
                             # st.toast, not st.success: the rerun below wipes
                             # the page before a success banner is ever painted,
                             # so the undo looked like it had done nothing.
@@ -5253,8 +5808,247 @@ elif page == "Change Log":
                                 f"voided_by = NULL WHERE id = ?;",
                                 (e["id"],),
                             )
+                            if e["table"] == "configuration_assignments":
+                                _recalculate_and_snapshot()
                             st.toast("Restored.", icon="↻")
                             st.rerun()
+
+elif page == "Configuration":
+    st.title("\N{GEAR} Configuration")
+    # [user, 2026-12-12] docs/configuration_panel.md is the design. Arithmetic:
+    # backend/scoring/configured.py; storage and undo: backend/configurations.py.
+    st.caption(
+        "Choose which indicators score a market and how much each weighs, preview the "
+        "effect, and apply it to one market, a set, or all of them. Every change is "
+        "recorded in **Old Edits** and can be undone; **Reset to default** returns markets "
+        "to the Operating Reference formula.")
+    _cat = run_query("SELECT * FROM scoring_indicators ORDER BY sort_order, score_key;")
+    # Cleaned as read: to_dict() turns a NULL note or band table into NaN, which
+    # is truthy - `note or ""` would pass NaN straight through (SPEC.md, the
+    # undo trap).
+    _cat_rows = [{**c,
+                  "note": c["note"] if has_value(c.get("note")) else "",
+                  "band_table": c["band_table"] if has_value(c.get("band_table")) else None,
+                  "eligible": int(c["eligible"]),
+                  "default_weight_bp": int(c["default_weight_bp"])}
+                 for c in _cat.to_dict("records")]
+    _gathered_all = _operating_reference_all()
+    _names_cfg = _config_names()
+    _cfg_params = run_query(
+        "SELECT name, value FROM methodology_parameters WHERE methodology_version = ?;",
+        (selected_methodology,))
+    _cfg_p = dict(zip(_cfg_params["name"], _cfg_params["value"]))
+    _min_cov = float(_cfg_p.get("CONFIG_MIN_COVERAGE", 0.8))
+    _labels = dict(zip(_cat["score_key"], _cat["label"]))
+    _dim_names = dict(DIMENSIONS)
+
+    # ---- 1. WHAT SCORES WHAT NOW ------------------------------------------
+    _on = {}
+    for _iso, _rec in _gathered_all.items():
+        _on.setdefault(_rec.get("configuration"), []).append(_iso)
+    st.dataframe(pd.DataFrame([{
+        "Configuration": _names_cfg.get(cid, cid),
+        "Markets": len(isos),
+        "Which": ", ".join(sorted(_country_label(i) for i in isos)) if cid is not None
+                 else ("every other market" if len(_on) > 1 else "every market")}
+        for cid, isos in sorted(_on.items(), key=lambda kv: kv[0] is not None)]),
+        width="stretch", hide_index=True)
+
+    # ---- 2. SCOPE ------------------------------------------------------------
+    _scope = st.radio("Apply to", ["This market", "A set of markets", "All markets"],
+                      horizontal=True, key="cfg_scope")
+    if _scope == "This market":
+        _country_picker("pick_country_config")
+        _isos = [selected_country_code]
+    elif _scope == "A set of markets":
+        _isos = st.multiselect("Markets", options=_COUNTRY_CODES, format_func=_country_label,
+                               key="cfg_set")
+    else:
+        _isos = list(_COUNTRY_CODES)
+
+    # Start from the configuration the scope is on, when it is one; else from
+    # the default's equivalent weights.
+    _current = {(_gathered_all.get(i) or {}).get("configuration") for i in _isos}
+    if len(_current) == 1 and next(iter(_current)) is not None:
+        _start_cfg = next(iter(_current))
+        _vconn = get_db_connection()
+        try:
+            _start = configuration_weights(_vconn, _start_cfg)
+        finally:
+            _vconn.close()
+        _start_label = f"the configuration in force, \N{LEFT DOUBLE QUOTATION MARK}{_names_cfg.get(_start_cfg)}\N{RIGHT DOUBLE QUOTATION MARK}"
+    else:
+        _start_cfg = None
+        _start = config_default_weights(_cat_rows)
+        _start_label = ("the default's equivalent weights" if len(_current) <= 1
+                        else "the default's equivalent weights (the markets selected are "
+                             "on different configurations)")
+    st.caption(f"Starting from {_start_label}.")
+
+    # ---- 3. THE WEIGHTS -------------------------------------------------------
+    _editor_df = pd.DataFrame([{
+        "Include": bool(_start.get(c["score_key"], 0)) if c["eligible"] else False,
+        "Indicator": c["label"],
+        "Dimension": f"{c['dimension']} \N{MIDDLE DOT} {_dim_names.get(c['dimension'], '')}",
+        "Weight %": round(_start.get(c["score_key"], 0) / 100, 2),
+        "Default %": round(int(c["default_weight_bp"]) / 100, 2),
+        "Note": ("" if c["eligible"] else "Cannot be weighted: ") + (c["note"] or ""),
+        "_key": c["score_key"], "_eligible": bool(c["eligible"])}
+        for c in _cat_rows])
+    _ekey = f"cfg_editor_{_scope}_{'-'.join(sorted(_isos))[:200]}_{_start_cfg}"
+    _edited = st.data_editor(
+        _editor_df, key=_ekey, hide_index=True, width="stretch",
+        disabled=["Indicator", "Dimension", "Default %", "Note"],
+        column_order=["Include", "Indicator", "Dimension", "Weight %", "Default %", "Note"],
+        column_config={
+            "Include": st.column_config.CheckboxColumn(width="small"),
+            "Weight %": st.column_config.NumberColumn(min_value=0.0, max_value=100.0,
+                                                      step=0.01, format="%.2f"),
+            "Default %": st.column_config.NumberColumn(format="%.2f"),
+            "Note": st.column_config.TextColumn(width="large")})
+    _weights = {}
+    for _r in _edited.to_dict("records"):
+        if _r["Include"] and _r["_eligible"]:
+            _weights[_r["_key"]] = int(round(float(_r["Weight %"] or 0) * 100))
+        elif _r["Include"] and not _r["_eligible"]:
+            st.warning(f"**{_r['Indicator']}** cannot be weighted and is left out: "
+                       f"{_r['Note']}")
+    _total = sum(_weights.values())
+    _errors = validate_config_weights(_weights, _cat_rows)
+    _dims = config_dimension_totals(_weights, _cat_rows)
+    _gov = config_governance_share(_weights, _cat_rows)
+    _gov_default = config_governance_share(config_default_weights(_cat_rows), _cat_rows)
+    _score_strip([
+        {"title": "Total", "value": f"{_total / 100:.2f}%",
+         "sub": "must be exactly 100.00%",
+         "tone": "ok" if _total == CONFIG_TOTAL_BP else "input"},
+        *[{"title": f"{d} \N{MIDDLE DOT} {_dim_names[d]}",
+           "value": f"{_dims.get(d, 0) / 100:.2f}%", "sub": "of the weight",
+           "tone": "neutral"} for d in "IJKL"],
+    ])
+    for _e in _errors:
+        st.error(_e)
+    if _gov > _gov_default:
+        st.warning(
+            f"**Governance carries {_gov / 100:.2f}% of the weight**, against "
+            f"{_gov_default / 100:.2f}% in the default. The World Bank warns that its "
+            "governance dimensions share sources, so weight spread across several of them "
+            "partly counts the same evidence more than once.")
+    if any(k == "fx_volatility_12m" for k in _weights):
+        st.info("FX volatility is scored on **draft bands**, over the last "
+                f"{_cfg_p.get('CONFIG_VOLATILITY_WINDOW_DAYS', 365):.0f} days. Its bands "
+                "await confirmation by the risk function.")
+
+    # ---- 4. PREVIEW ------------------------------------------------------------
+    if _isos and not _errors:
+        _prev = []
+        for _iso in _isos:
+            _rec = _gathered_all.get(_iso) or {}
+            _new = weighted_composite(indicator_scores(_rec), _weights, _min_cov,
+                                      (_rec.get("components") or {}).get("flag_validity"))
+            _now = (_rec.get("composite") or {}).get("value")
+            _dflt = (_rec.get("default_composite") or {}).get("value")
+            _prev.append({
+                "Market": _country_label(_iso),
+                "Default formula": _dflt,
+                "Now": _now,
+                "With these weights": _new["value"],
+                "Band now": _composite_band(_now)[0] or "",
+                "Band after": _composite_band(_new["value"])[0] or "",
+                "Coverage": f"{_new['coverage'] * 100:.0f}%",
+                "Notes": ("no composite: below the coverage floor" if _new["value"] is None
+                          else ("partial \N{EM DASH} missing " + ", ".join(
+                              _labels.get(m, m) for m in _new["missing"]))
+                          if _new["partial"] else "")
+                         + (" \N{MIDDLE DOT} capped by the expropriation flag"
+                            if _new["capped"] else "")})
+        _prev_df = pd.DataFrame(_prev)
+        _moved = sum(1 for p_ in _prev if p_["Band now"] != p_["Band after"])
+        st.markdown(f"**Preview** \N{EM DASH} {len(_prev)} market(s); **{_moved}** would "
+                    "change band. Nothing is saved until you apply.")
+        st.dataframe(_prev_df, width="stretch", hide_index=True,
+                     column_config={c: st.column_config.NumberColumn(format="%.1f")
+                                    for c in ("Default formula", "Now", "With these weights")})
+        _download_table(_prev_df, "configuration_preview", "dl_cfg_preview",
+                        sheet_name="Preview")
+
+    # ---- 5. APPLY, OR RESET -----------------------------------------------------
+    _c1, _c2 = st.columns(2)
+    _cfg_name = _c1.text_input("Name for this configuration",
+                               placeholder="e.g. Governance-weighted, Q1 review",
+                               key="cfg_name")
+    _cfg_reason = _c2.text_input("Reason (required)", key="cfg_reason")
+    _b1, _b2 = st.columns(2)
+    _can_apply = bool(_isos) and not _errors and bool(_cfg_reason.strip())
+    if _b1.button(f"Apply to {len(_isos)} market(s)", type="primary",
+                  disabled=not _can_apply, key="cfg_apply"):
+        _wconn = get_db_connection()
+        try:
+            _cid = create_configuration(_wconn, _cfg_name, _weights, _cfg_reason, ANALYST_ID)
+            assign_configuration(_wconn, _isos, _cid, _cfg_reason, ANALYST_ID)
+            _wconn.commit()
+        finally:
+            _wconn.close()
+        with st.spinner("Recalculating the scores\N{HORIZONTAL ELLIPSIS}"):
+            _recalculate_and_snapshot()
+        st.toast(f"Applied to {len(_isos)} market(s). Undo it from Old Edits.", icon="✅")
+        st.rerun()
+    if _b2.button(f"Reset {len(_isos)} market(s) to default",
+                  disabled=not (_isos and _cfg_reason.strip()), key="cfg_reset"):
+        _wconn = get_db_connection()
+        try:
+            assign_configuration(_wconn, _isos, None, _cfg_reason, ANALYST_ID)
+            _wconn.commit()
+        finally:
+            _wconn.close()
+        with st.spinner("Recalculating the scores\N{HORIZONTAL ELLIPSIS}"):
+            _recalculate_and_snapshot()
+        st.toast(f"{len(_isos)} market(s) back on the default formula.", icon="↩")
+        st.rerun()
+    if not _cfg_reason.strip():
+        st.caption("A reason is required to apply or reset \N{EM DASH} it is kept with the "
+                   "change in Old Edits.")
+
+    # ---- 6. THE RULES USED ------------------------------------------------------
+    with st.expander("Rules used", expanded=False):
+        st.markdown(
+            "**The default** is the Operating Reference formula, unchanged: each dimension "
+            "is the rounded-down average of its inputs, the composite the average of the "
+            "four dimensions, rounded half-up to one decimal. Its equivalent weights "
+            "(the *Default %* column) are 25% per dimension.\n\n"
+            "**A custom configuration** is a weighted average of the selected indicators' "
+            "1\N{EN DASH}5 band scores, rounded half-up to one decimal. There is no "
+            "per-dimension round-down: that rule settles the average of two equal inputs "
+            "and has no clean meaning with arbitrary weights.\n\n"
+            f"**Coverage floor.** The indicators present must carry at least "
+            f"**{_min_cov * 100:.0f}%** of the weight. Their weights are then scaled up to "
+            "fill the gap and the score is labelled *partial*, naming what is missing; "
+            "below the floor there is no composite. One unpublished input must not blank a "
+            "market, but the gap stays in view \N{EM DASH} the least transparent markets are "
+            "often the riskiest.\n\n"
+            "**The expropriation cap applies in every configuration**, outside the weights: "
+            "a valid flag caps the composite whatever the other indicators say.\n\n"
+            "**Weights** are entered as percentages with two decimals and must total exactly "
+            "100.00% (stored in basis points, so 6.25% is exact).\n\n"
+            "**One indicator per concept.** The sovereign rating and its IMF debt-distress "
+            "substitute are one input; reserve cover is the one resolved figure, not its "
+            "individual sources.\n\n"
+            f"**FX volatility**, when weighted, is measured over the last "
+            f"**{_cfg_p.get('CONFIG_VOLATILITY_WINDOW_DAYS', 365):.0f} days** \N{EM DASH} the "
+            "one-year observation period of market-risk practice \N{EM DASH} on draft bands; "
+            "the three-year figure stays on screen as context, and long-horizon currency "
+            "crises are counted once, by the cumulative depreciation the default already "
+            "scores.\n\n"
+            "**Comparability.** Every score names the configuration that produced it; All "
+            "Countries shows the default formula's score beside any custom one. The "
+            "supervisor's run workbook always uses the default formula.\n\n"
+            "**History and Signals.** Stored quarters are never rewritten. A custom market's "
+            "trend compares its past quarters re-scored under its configuration, and Signals "
+            "separates what a configuration change moved from what happened in the country.\n\n"
+            "**Recording.** Applying or resetting needs a reason, is recorded per market in "
+            "Old Edits, and can be undone there; the scores are recalculated at once.")
+        st.caption("The full design, with the problems anticipated and how each is handled: "
+                   "docs/configuration_panel.md.")
 
 elif page == "Data Ingestion Audit":
     st.title("🗄️ Ingestion Logging & Ingestor Trigger")
@@ -5293,12 +6087,14 @@ elif page == "Data Ingestion Audit":
             ("TradingEconomics",
              "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor",
              "TRADING_ECONOMICS", "ratings",
-             "Sovereign ratings, S&P and Moody's only - no Fitch."),
-            ("TheGlobalEconomy",
-             "backend.ingestion.theglobaleconomy", "TheGlobalEconomyRatingsIngestor",
-             "THEGLOBALECONOMY", "ratings",
-             "Sovereign ratings from all THREE agencies - the only source here with "
-             "Fitch. Full rating history per market. Scraped."),
+             "Sovereign ratings, S&P. No Fitch, and Moody's no longer appears on "
+             "its pages."),
+            ("Wikipedia ratings",
+             "backend.ingestion.wikipedia_ratings", "WikipediaRatingsIngestor",
+             "WIKIPEDIA", "ratings",
+             "S&P, Moody's and Fitch from Wikipedia's dated, cited list - the feed "
+             "of Fitch and Moody's. Undated or off-scale ratings are refused; a "
+             "jump of more than the seeded notches is held for review."),
             ("IMF",
              "backend.ingestion.imf_il", "ImfInternationalLiquidityIngestor",
              "IMF_IL", "observations",
@@ -5383,6 +6179,57 @@ elif page == "Data Ingestion Audit":
         # as a single-source run is - there is no second path that could disagree.
         with _refresh_box:
             _quarter_countdown_notice()
+
+            # ---- Source health ---------------------------------------------
+            #
+            # [user, 2026-12-12: "will these fixes be sustainable for a year at
+            # least? the analyst will have the dashboard running"] Scraped
+            # sources will break again; this is what makes a break visible the
+            # day it happens, without reading the run log. Thresholds and
+            # retirement are seed data (data_sources), the states are
+            # backend/source_health.py.
+            _health = source_health(
+                run_query("SELECT code, name, refresh_expected_days, retired_on "
+                          "FROM data_sources;").to_dict("records"),
+                run_query("SELECT source_code, status, retrieved_at "
+                          "FROM ingestion_runs;").to_dict("records"),
+                datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
+            _failing = [h for h in _health if h["state"] == "FAILING"]
+            _overdue = [h for h in _health if h["state"] == "OVERDUE"]
+            if _failing:
+                st.error(
+                    "**Failing: " + ", ".join(h["name"] for h in _failing) + ".** "
+                    "Nothing new is arriving from "
+                    + ("this source" if len(_failing) == 1 else "these sources")
+                    + "; the register still holds and scores what the last good run "
+                    "brought, and every value keeps its own date. Try the refresh "
+                    "below; if it fails again, the source has most likely changed and "
+                    "needs a developer \N{EM DASH} the detail is in Source health.")
+            if _overdue:
+                st.warning(
+                    "**Not refreshed recently: "
+                    + ", ".join(h["name"] for h in _overdue) + ".** Run the refresh "
+                    "below.")
+            if not _failing and not _overdue:
+                st.success("Every active source ran successfully on its last refresh.")
+            _icons = {"FAILING": "\N{CROSS MARK} Failing",
+                      "OVERDUE": "\N{WARNING SIGN} Overdue",
+                      "NEVER_RUN": "\N{WHITE CIRCLE} Never run",
+                      "OK": "\N{WHITE HEAVY CHECK MARK} OK",
+                      "RETIRED": "\N{BLACK SQUARE FOR STOP} Discontinued"}
+            with st.expander("Source health", expanded=bool(_failing)):
+                _health_df = pd.DataFrame([{
+                    "Source": h["name"],
+                    "State": _icons[h["state"]],
+                    "Last successful run": h["last_success"] or "",
+                    "Days since": h["days_since_success"],
+                    "Expected every (days)": h["refresh_expected_days"],
+                    "What it means": h["message"],
+                } for h in _health])
+                st.dataframe(_health_df, width="stretch", hide_index=True)
+                _download_table(_health_df, "source_health", "dl_source_health",
+                                sheet_name="Source health")
+
             _rc1, _rc2 = st.columns([1, 3])
             _go = _rc1.button("\N{CLOCKWISE OPEN CIRCLE ARROW} Refresh all sources "
                               "and recalculate", type="primary",
@@ -5429,6 +6276,9 @@ elif page == "Data Ingestion Audit":
                     # describing data the register no longer holds.
                     _rebuilt = ensure_history(_conn, selected_methodology,
                                               rebuild=True)
+                    # What Signals compares: this calculation, kept, against the
+                    # one before it (backend/score_snapshots.py).
+                    record_snapshot(_conn, selected_methodology, _gathered)
                 finally:
                     _conn.close()
                 _operating_reference_all.clear()
@@ -5436,6 +6286,7 @@ elif page == "Data Ingestion Audit":
                 _quarterly_trends.clear()
                 _reserves_resolutions.clear()
                 _fx_volatility_all.clear()
+                _signals_all.clear()
                 run_query.clear()
 
                 _failed = [r for r in _results if r["Result"] != "SUCCESS"]
@@ -5550,6 +6401,73 @@ elif page == "Data Ingestion Audit":
             "Every ingestor writes observations only. Nothing here changes what the register "
             "asserts — that needs an accepted review decision."
         )
+
+    # ---- Convertibility & transfer sources: link and content check ---------
+    # [user, 2026-12-12: "verify the convertibility and transfer sections
+    # sources"] backend/source_verification.py. Run on demand - it visits every
+    # cited page once, so it is not part of "Refresh all"; the Source health
+    # panel turns amber when it has not run for a quarter. It never changes a
+    # citation, an answer or a score.
+    with st.expander("\N{LINK SYMBOL} Convertibility & transfer sources \N{EM DASH} "
+                     "link and content check", expanded=False):
+        _vconn = get_db_connection()
+        try:
+            _all_checks = latest_source_checks(_vconn)
+        finally:
+            _vconn.close()
+        _vc1, _vc2 = st.columns([1, 3])
+        _go_check = _vc1.button("Check all source links", key="run_source_check")
+        _vc2.caption(
+            "Opens every citation behind the convertibility assessments once, where the "
+            "site's robots.txt permits it, and records whether it still exists and still "
+            "mentions what is cited. Sites that refuse automated checks are marked for a "
+            "manual look, never forced. Takes a few minutes.")
+        if _go_check:
+            with st.spinner("Checking every cited source\N{HORIZONTAL ELLIPSIS}"):
+                try:
+                    _res = run_source_verification()
+                    st.toast(f"Source check {_res['status']}: "
+                             + ", ".join(f"{SOURCE_LINK_LABELS.get(k, k)} {v}"
+                                         for k, v in sorted(_res["counts"].items())))
+                except Exception as _err:
+                    st.error(f"The source check failed: {type(_err).__name__}: {_err}")
+            run_query.clear()
+            st.rerun()
+        if not _all_checks:
+            st.info("No check has been run yet.")
+        else:
+            _vdf = pd.DataFrame([{
+                "Scope": c["scope"], "Source": c["source"],
+                "What it supports": c["supports"],
+                "Link": SOURCE_LINK_LABELS.get(c["link_status"], c["link_status"]),
+                "Page mentions": source_content_label(c["content_status"], c["terms"],
+                                                      c["terms_found"]),
+                "Archived copy": c["archive_url"] if has_value(c["archive_url"]) else None,
+                "Archived copy mentions": (source_content_label(
+                    c["archive_content_status"], c["terms"], c["terms_found"])
+                    if has_value(c["archive_content_status"]) else ""),
+                "Note": c["note"] if has_value(c["note"]) else "",
+                "URL": c["url"], "Checked": str(c["checked_at"])[:10],
+            } for c in _all_checks.values()])
+            _counts = _vdf["Link"].value_counts()
+            st.markdown(" \N{MIDDLE DOT} ".join(f"**{k}**: {v}" for k, v in _counts.items()))
+            _attention = _vdf[_vdf["Link"].isin(
+                [SOURCE_LINK_LABELS[k] for k in SOURCE_NEEDS_ATTENTION])
+                | _vdf["Page mentions"].str.startswith("none of")]
+            _show_all = st.toggle("Show every citation, not only those needing a look",
+                                  key="source_check_all")
+            _view = _vdf if _show_all else _attention
+            st.dataframe(_view.sort_values(["Link", "Scope"]), width="stretch",
+                         hide_index=True,
+                         column_config={"URL": st.column_config.LinkColumn(),
+                                        "Archived copy": st.column_config.LinkColumn()})
+            _download_table(_vdf.sort_values(["Link", "Scope"]), "source_link_check",
+                            "dl_source_check", sheet_name="Source check")
+            st.caption(
+                f"{len(_attention)} of {len(_vdf)} citations need a look: the link is gone, "
+                "the site would not let it be checked, or the page does not mention what is "
+                "cited. **Page mentions** shows the page contains the cited figures and "
+                "names, not that they support the score \N{EM DASH} that stays your judgement.")
 
 
     # Ingestion Runs Log Table

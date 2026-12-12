@@ -352,7 +352,11 @@ def fill(template: Path, out_path: Path, gathered: Dict[str, Dict[str, Any]], *,
             continue
         platform = {"Sovereign": g["I"], "Currency": g["components"]["currency"],
                     "External & currency": g["J"], "Convertibility & transfer": g["K"],
-                    "Regulatory": g["L"], "Composite": g["composite"]["value"],
+                    "Regulatory": g["L"],
+                    # The supervisor's workbook implements the Operating Reference
+                    # formula: always the DEFAULT composite, whatever configuration
+                    # a market is on (docs/configuration_panel.md, problem 7).
+                    "Composite": (g.get("default_composite") or g["composite"])["value"],
                     "Trend": g["trend"]["value"], "Appetite tier": g["appetite_tier"]}
         sheet = {f: scoring.cell(rr, col).value for f, col in SCORING_FIELDS.items()}
         diffs = [(f, sheet[f], platform[f]) for f in SCORING_FIELDS if not _same(sheet[f], platform[f])]

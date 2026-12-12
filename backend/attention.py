@@ -27,6 +27,7 @@ REASONS: Dict[str, str] = {
     "SOVEREIGN_DSA": "Sovereign - no current rating, scored on the IMF DSA",
     "SOVEREIGN_NONE": "Sovereign - no rating and no DSA, political stability alone",
     "CURRENCY_ONE_LIMB": "Currency - no 36-month figure, one limb only",
+    "CURRENCY_ADMINISTERED": "Currency - rate did not move (possibly administered), withheld until reviewed",
     "CONVERTIBILITY_FLOOR": "Convertibility - floor score, practice not confirmed",
     "CONVERTIBILITY_NONE": "Convertibility - not assessed",
     "EXPROPRIATION_NOT_VALID": "Expropriation - flag not valid, no precedent",
@@ -59,6 +60,9 @@ def attention_reasons(record: Dict[str, Any]) -> List[str]:
     if (components.get("depreciation") or {}).get("score") is not None and \
             (components.get("depreciation_36m") or {}).get("score") is None:
         found.add("CURRENCY_ONE_LIMB")
+
+    if (components.get("currency_review") or {}).get("status") == "WITHHELD":
+        found.add("CURRENCY_ADMINISTERED")
 
     if record.get("K") is None:
         found.add("CONVERTIBILITY_NONE")
@@ -103,6 +107,7 @@ INDICATORS: Dict[str, Any] = {
                                        "SOVEREIGN_DSA": REVIEW,
                                        "SOVEREIGN_STALE": REVIEW}),
     "currency": ("Currency", {"CURRENCY_NONE": INPUT,
+                              "CURRENCY_ADMINISTERED": INPUT,
                               "CURRENCY_ONE_LIMB": REVIEW}),
     "convertibility": ("Convertibility & transfer", {"CONVERTIBILITY_NONE": INPUT,
                                                      "CONVERTIBILITY_FLOOR": REVIEW}),

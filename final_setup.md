@@ -194,6 +194,21 @@ terminal into a browser.
 - **To stop it:** click into the terminal and press **Ctrl+C**.
 - **Another port:** add `--server.port 8502`.
 
+### Or without a terminal: the desktop icon
+
+For someone who does not use a terminal, do this once:
+
+1. In the project folder, double-click **`Create desktop shortcut.bat`**. A **Country Risk
+   Dashboard** icon, with the firm's logo, appears on the desktop.
+2. From then on, **double-click the icon**. A black window opens and the dashboard opens in the
+   browser. The very first time it can take a few minutes while it installs what it needs.
+
+- **Keep the black window open** while using the dashboard; closing it stops the dashboard.
+- Double-clicking the icon while the dashboard is already open just brings the browser back to it.
+- If something is missing (Python, the database), the black window says what, in plain words.
+- The icon runs `Start Risk Dashboard.bat`, which finds Python (the project's `.venv` first,
+  then Python 3.12) and runs `start_dashboard.py`. Neither needs editing if the folder moves.
+
 ---
 
 ## Step 9 — Check it actually works
@@ -207,10 +222,12 @@ terminal into a browser.
 | 5 | Click a row in the table | That market's **Country Risk Profile** opens |
 | 6 | On the profile: composite and trend at the top, **Details** expander | Four dimension scores inside it |
 | 7 | Open the **Convertibility & transfer** tab | Three question scores, sources, and a copyable re-check prompt |
-| 8 | Go to **Signals** | Deteriorated / Improved cards and a signal table for the selected market |
-| 9 | Go to **History** | A quarter picker, the register as it stood that quarter, and the quarter-end countdown |
-| 10 | Go to **Data Ingestion Audit** | One row per source with its last run; the refresh button at the top |
-| 11 | Stop (Ctrl+C) and start again | Everything is still there |
+| 8 | Go to **Old Edits** | Every analyst entry for the chosen market, newest first, each with **Undo** |
+| 9 | Go to **Configuration** | Which configuration scores which market, the indicator table with weights totalling 100.00%, and **Rules used** |
+| 10 | Go to **History** | A quarter picker, the register as it stood that quarter, and the quarter-end countdown |
+| 11 | Go to **Signals** | Critical / Material / Minor counts, *Since the last refresh*, and indicator alerts for every market |
+| 12 | Go to **Data Ingestion Audit** | *Source health* at the top, then one row per source with its last run and the refresh button |
+| 13 | Stop (Ctrl+C) and start again | Everything is still there |
 
 If the composite column is empty for every market, step 7's data load did not finish — run
 `python run_setup.py` again and read the summary.
@@ -224,13 +241,16 @@ If the composite column is empty for every market, step 7's data load did not fi
 python -m streamlit run frontend/app.py
 ```
 
+Or double-click the **Country Risk Dashboard** icon on the desktop (Step 8).
+
 **To refresh the market data**, either press **Refresh all sources and recalculate** at the top of
 the *Data Ingestion Audit* page, or run `python run_setup.py` again in a terminal. Both run every
 source, recalculate the scores, and record them against the current quarter.
 
 > **Refresh before a quarter ends.** Whatever was last calculated inside a quarter is what the
-> register keeps as that quarter's history — a closed quarter is never recomputed. The
-> *History* page counts down to the quarter end and turns red in the last fortnight.
+> register keeps as that quarter's history. A closed quarter is recomputed only when a source
+> later publishes better data for it. The *History* page counts down to the quarter end and
+> turns red in the last fortnight.
 
 **To get your latest changes from GitHub** (Route A only):
 

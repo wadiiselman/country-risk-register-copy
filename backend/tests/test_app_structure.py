@@ -37,6 +37,7 @@ def test_the_edit_dialog_is_a_dialog():
 @pytest.mark.parametrize("name", [
     "run_query", "_operating_reference_all", "_quarterly_trends",
     "_by_source_all", "_reserves_resolutions", "_fx_volatility_all",
+    "_signals_all",
 ])
 def test_the_expensive_readers_stay_cached(name):
     """Each of these reads the whole register. Uncached, they run on every
@@ -111,3 +112,52 @@ def test_the_edit_dialog_offers_to_replace_a_measured_value(seeded_db):
     # v_effective_observations carries the value as text: overrides and
     # assessments store what was typed, so the view speaks one type.
     assert float(row[0]) == 7.6
+
+
+# ---- Navigation [user, 2026-12-12] -----------------------------------------
+def _pages():
+    for node in TREE.body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == "PAGES" for t in node.targets):
+            return [e.value for e in node.value.elts]
+    raise AssertionError("PAGES is not defined at module level")
+
+
+def test_page_order_is_the_one_asked_for():
+    assert _pages() == ["All Countries", "Country Risk Profile", "Old Edits",
+                        "Configuration", "History", "Signals", "Data Ingestion Audit"]
+
+
+def test_every_page_has_a_branch():
+    """A page in the list with no `page == ...` branch renders blank."""
+    handled = {n.comparators[0].value for n in ast.walk(TREE)
+               if isinstance(n, ast.Compare) and isinstance(n.left, ast.Name)
+               and n.left.id == "page" and isinstance(n.comparators[0], ast.Constant)}
+    assert set(_pages()) <= handled, set(_pages()) - handled
+
+
+def test_the_old_sidebar_country_key_is_gone():
+    """Deep links once wrote "country_select"; a leftover would silently stop
+    a table click from opening the market it names."""
+    assert "\"country_select\"" not in APP.read_text(encoding="utf-8")
+
+
+# ---- Cached functions draw nothing [2026-12-12] ----------------------------
+DISPLAY_CALLS = {"toast", "write", "markdown", "caption", "info", "warning", "error",
+                 "success", "dataframe", "table", "metric", "plotly_chart", "button",
+                 "spinner", "progress", "text", "json", "code", "expander", "columns"}
+
+
+@pytest.mark.parametrize("name", sorted(
+    n for n, node in FUNCTIONS.items()
+    if any(ast.unparse(d).startswith("st.cache_data") for d in node.decorator_list)))
+def test_a_cached_function_draws_nothing(name):
+    """A Streamlit element called inside a cached function is REPLAYED on every
+    later cache hit, and replaying it inside a layout block the function did not
+    create raises CacheReplayClosureError (Streamlit 1.64). _quarterly_trends
+    toasted on the first load of a new quarter and took the profile page down."""
+    calls = [n.func.attr for n in ast.walk(FUNCTIONS[name])
+             if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+             and isinstance(n.func.value, ast.Name) and n.func.value.id == "st"
+             and n.func.attr in DISPLAY_CALLS]
+    assert not calls, f"{name} draws {calls} inside its cache"

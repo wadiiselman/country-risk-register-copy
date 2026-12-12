@@ -16,8 +16,12 @@ import datetime
 from typing import Any, Dict, List, Optional
 
 from backend.signals import GREEN, RED, describe, is_current, signal_for
+from backend.severity import (
+    CRITICAL, ORDER as SEVERITY_ORDER, currency_crash, group_by_concept, indicator_tier,
+    past_changes, rating_tier,
+)
 
-__all__ = ["NEW_WITHIN_DAYS", "load_rules", "signals_for", "summary"]
+__all__ = ["NEW_WITHIN_DAYS", "load_rules", "signals_all", "signals_for", "summary"]
 
 # A value counts as NEW - "this arrived in the latest extraction" - when it was
 # retrieved within this many days. It is deliberately generous: an analyst
@@ -55,7 +59,7 @@ def _series(conn, iso: str) -> Dict[str, List[Dict[str, Any]]]:
     out: Dict[str, List[Dict[str, Any]]] = {}
     for row in _rows(conn, """
             SELECT sim.indicator_code, sim.source_code, qo.as_of_date, qo.value,
-                   qo.retrieved_at
+                   qo.retrieved_at, qo.source_indicator_mapping_id AS mapping_id
             FROM v_latest_quantitative_observations qo
             JOIN source_indicator_mappings sim ON sim.id = qo.source_indicator_mapping_id
             WHERE qo.country_code = ? AND qo.is_forecast = 0
@@ -104,7 +108,8 @@ def _category_points(rows: List[Dict[str, Any]],
 
 
 def _rating_signals(conn, iso: str, as_of: datetime.date,
-                    window_days: int = 400) -> List[Dict[str, Any]]:
+                    window_days: int = 400,
+                    params: Optional[Dict[str, float]] = None) -> List[Dict[str, Any]]:
     """Upgrades and downgrades, per agency, from the action history."""
     scale = {(r["agency_scale"], r["rating"]): r["notch"]
              for r in _rows(conn, "SELECT agency_scale, rating, notch FROM "
@@ -115,14 +120,19 @@ def _rating_signals(conn, iso: str, as_of: datetime.date,
                 or scale.get(("S&P", rating)))       # Fitch shares S&P's scale
 
     actions: Dict[str, List[Dict[str, Any]]] = {}
-    # The action carries no retrieval time of its own; the run that brought it
-    # does, which is what "arrived in the latest extraction" means here.
+    # The action carries no retrieval time of its own; the FIRST run that
+    # brought it does - "arrived in the latest extraction" means first seen,
+    # not re-read. One row per (agency, date, rating): every run, and every
+    # source, stores the same action again, and two copies of one action as
+    # the last two rows would compare it with itself and miss a real move.
     for row in _rows(conn, """
-            SELECT sro.agency, sro.rating, sro.outlook, sro.as_of_date,
-                   ir.retrieved_at
+            SELECT sro.agency, sro.rating, sro.as_of_date,
+                   MAX(sro.outlook) AS outlook, MIN(ir.retrieved_at) AS retrieved_at
             FROM sovereign_rating_observations sro
             LEFT JOIN ingestion_runs ir ON ir.id = sro.ingestion_run_id
-            WHERE sro.country_code = ? ORDER BY sro.agency, sro.as_of_date;""", (iso,)):
+            WHERE sro.country_code = ?
+            GROUP BY sro.agency, sro.as_of_date, sro.rating
+            ORDER BY sro.agency, sro.as_of_date;""", (iso,)):
         actions.setdefault(row["agency"], []).append(row)
 
     out = []
@@ -137,7 +147,10 @@ def _rating_signals(conn, iso: str, as_of: datetime.date,
         now, before = notch(agency, latest["rating"]), notch(agency, previous["rating"])
         if now == before:
             continue
+        tier, tier_reasons = rating_tier(before, now, params or {})
         out.append({
+            "severity": tier,
+            "severity_reasons": tier_reasons,
             "indicator_code": "SOVEREIGN_RATING_ACTION",
             "name": f"{agency} rating action",
             "verdict": GREEN if now > before else RED,
@@ -156,19 +169,60 @@ def _rating_signals(conn, iso: str, as_of: datetime.date,
     return out
 
 
-def signals_for(conn, iso: str, as_of: Optional[datetime.date] = None,
-                ) -> List[Dict[str, Any]]:
-    """Every signal for one market, worst news first.
+def _params(conn) -> Dict[str, float]:
+    """The seeded severity thresholds (methodology_parameters, newest version)."""
+    out: Dict[str, float] = {}
+    for r in _rows(conn, "SELECT name, value FROM methodology_parameters "
+                         "ORDER BY methodology_version;"):
+        out[r["name"]] = r["value"]
+    return out
 
-    Red before green, scored before context, biggest move first inside that -
-    the order an analyst reads in.
+
+def _wgi_significance(conn, iso: str) -> Dict[str, Optional[str]]:
+    from backend.governance import dimensions, wgi_rows
+    return {d["code"]: d["significance"] for d in dimensions(wgi_rows(conn, iso))}
+
+
+def _first_seen(conn, iso: str, row: Dict[str, Any]) -> Optional[str]:
+    """When this exact value (same series, date and figure) was FIRST retrieved."""
+    if not row.get("mapping_id"):
+        return row.get("retrieved_at")
+    found = _rows(conn, """
+        SELECT MIN(ir.retrieved_at) AS t
+        FROM quantitative_observations q
+        JOIN ingestion_runs ir ON ir.id = q.ingestion_run_id
+        WHERE q.source_indicator_mapping_id = ? AND q.country_code = ?
+          AND q.as_of_date = ? AND q.value = ?;""",
+        (row["mapping_id"], iso, row["as_of_date"], row["value"]))
+    return (found[0]["t"] if found and found[0]["t"] else row.get("retrieved_at"))
+
+
+def _month_ends(rows: List[Dict[str, Any]]) -> List[tuple]:
+    """The last observation of each calendar month."""
+    last: Dict[str, tuple] = {}
+    for r in rows:
+        last[str(r["as_of_date"])[:7]] = (r["as_of_date"], r["value"])
+    return [last[k] for k in sorted(last)]
+
+
+def signals_for(conn, iso: str, as_of: Optional[datetime.date] = None,
+                params: Optional[Dict[str, float]] = None,
+                ) -> List[Dict[str, Any]]:
+    """Every signal for one market, most serious first.
+
+    Each carries `severity` (CRITICAL / MATERIAL / MINOR, backend/severity.py)
+    and the reasons for it. Critical before Material before Minor, red before
+    green inside a tier, scored before context, biggest move first - the order
+    an analyst reads in.
     """
     as_of = as_of or datetime.date.today()
+    params = params if params is not None else _params(conn)
     rules = load_rules(conn)
     names = {r["code"]: r["name"] for r in
              _rows(conn, "SELECT code, name FROM indicator_definitions;")}
     series = _series(conn, iso)
     entries = _assessments(conn, iso)
+    wgi: Optional[Dict[str, Optional[str]]] = None
 
     out: List[Dict[str, Any]] = []
     for code, rule in rules.items():
@@ -199,32 +253,93 @@ def signals_for(conn, iso: str, as_of: Optional[datetime.date] = None,
             continue
         latest_row = rows[-1]
         unit = "" if rule["measure"] == "PCT" else ""
+        if rule.get("significance_test") == "WGI_INTERVAL" and wgi is None:
+            wgi = _wgi_significance(conn, iso)
+        tier, tier_reasons, z = indicator_tier(
+            signal, rule,
+            past_changes(points, int(rule["window_days"]), int(rule["tolerance_days"]),
+                         rule["measure"]),
+            params, (wgi or {}).get(code))
         signal.update({
             "name": names.get(code, code),
             "headline": describe(signal, unit),
             "source": latest_row.get("source_code", "Analyst entry"),
             "retrieved_at": latest_row.get("retrieved_at"),
+            "severity": tier,
+            "severity_reasons": tier_reasons,
+            "robust_z": z,
+            "first_seen": _first_seen(conn, iso, latest_row),
         })
         out.append(signal)
 
-    out.extend(_rating_signals(conn, iso, as_of))
+    out.extend(_rating_signals(conn, iso, as_of, params=params))
+
+    # A currency crash (Frankel & Rose) on the month-end rate: not a threshold
+    # on one window's move but a definition over two years, so it is its own
+    # signal, always Critical, and only while the series is current.
+    fx = series.get("FX_RATE_USD") or []
+    if fx and is_current(fx[-1]["as_of_date"], as_of, 31, 31):
+        crash = currency_crash(_month_ends(fx), params)
+        if crash:
+            out.append({
+                "indicator_code": "FX_CURRENCY_CRASH",
+                "name": "Currency crash (Frankel & Rose definition)",
+                "verdict": RED,
+                "severity": CRITICAL,
+                "severity_reasons": [
+                    f"{crash['depreciation_pct']:.0f}% depreciation against the USD over "
+                    f"twelve months, {crash['depreciation_pct'] - crash['previous_pct']:.0f} "
+                    f"points faster than the twelve months before"],
+                "headline": f"{crash['previous_pct']:+.0f}% → "
+                            f"{crash['depreciation_pct']:+.0f}% a year, "
+                            f"{crash['from']} → {crash['to']}",
+                "latest_date": crash["to"], "previous_date": crash["from"],
+                "retrieved_at": fx[-1].get("retrieved_at"),
+                "source": fx[-1].get("source_code"),
+                "role": "scored",
+                "note": "Depreciation feeds the currency score of dimension J.",
+            })
 
     for signal in out:
-        retrieved = str(signal.get("retrieved_at") or "")[:10]
+        # FIRST seen, not last read: every refresh re-reads every value, so the
+        # latest retrieval made every alert "new" after any refresh.
+        first = signal.get("first_seen") or signal.get("retrieved_at")
+        retrieved = str(first or "")[:10]
         signal["new"] = bool(retrieved) and (
             as_of - datetime.date.fromisoformat(retrieved)).days <= NEW_WITHIN_DAYS
 
+    # One row per concept per market (signal_rules.concept): the scored figure
+    # leads, other sources of the same idea are listed under it.
+    out = group_by_concept(out, {code: r.get("concept") for code, r in rules.items()})
+
     def order(signal: Dict[str, Any]):
-        return (0 if signal["verdict"] == RED else 1,
+        return (SEVERITY_ORDER.get(signal.get("severity"), 9),
+                0 if signal["verdict"] == RED else 1,
                 0 if signal.get("role") == "scored" else 1,
                 -abs(signal.get("change") or 0))
 
     return sorted(out, key=order)
 
 
+def signals_all(conn, as_of: Optional[datetime.date] = None,
+                isos: Optional[List[str]] = None) -> Dict[str, List[Dict[str, Any]]]:
+    """{iso: signals} for every market, in one pass.
+
+    Reads the latest-observations snapshot once (backend/db.py) - this connection
+    must not also write observations.
+    """
+    from backend.db import use_latest_snapshot
+    use_latest_snapshot(conn)
+    params = _params(conn)
+    isos = isos or [r["iso_code"] for r in _rows(
+        conn, "SELECT iso_code FROM countries ORDER BY name;")]
+    return {iso: signals_for(conn, iso, as_of, params) for iso in isos}
+
+
 def summary(signals: List[Dict[str, Any]]) -> Dict[str, int]:
     """Counts the page's header strip reads."""
     return {
+        "critical": sum(1 for s in signals if s.get("severity") == CRITICAL),
         "red": sum(1 for s in signals if s["verdict"] == RED),
         "green": sum(1 for s in signals if s["verdict"] == GREEN),
         "scored": sum(1 for s in signals if s.get("role") == "scored"),

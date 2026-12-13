@@ -68,6 +68,9 @@ apart from measurements everywhere and drawn dashed.
 
 ## Quick start
 
+> **Installing it for someone who does not use a terminal?** Follow
+> **[SETUP_GUIDE.md](SETUP_GUIDE.md)** — Python, Git, clone, a desktop icon, done.
+
 Requires **Python 3.11 or newer**. In a terminal (PowerShell on Windows), in this folder:
 
 ```bash

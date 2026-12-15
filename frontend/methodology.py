@@ -52,7 +52,7 @@ speculative-grade.
 {rating_bands}
 
 **Where it stands on less than usual.** A market scored on the DSA, or on political stability
-alone, appears under *Needs attention* on the register - the score stands, but not on an
+alone, is named in the register's *Needs attention* column - the score stands, but not on an
 agency's judgement of that sovereign.
 """,
 
@@ -245,16 +245,14 @@ is exactly what a spreadsheet does when it treats a blank as a zero.
 
 {composite_bands}
 
-**Trend.** Three markers, each comparing today with a year earlier: the rating band and outlook,
-the resolved reserve cover, and the worst rolling depreciation. Two improving and none
-deteriorating reads Improving, two deteriorating and none improving reads Deteriorating, anything
-else Stable. A marker that cannot be computed leaves the trend blank rather than guessing, and a
-recorded named event - a coup, a new exchange control, sanctions lifted - overrides the computed
-answer.
+**Trend.** Read from the composite's own history, quarter by quarter, including the quarter now
+running. The current score is compared with the previous quarter's; where the two are equal, the
+comparison steps back until a quarter differs. A higher score reads Improving, a lower one
+Deteriorating, and Stable means every quarter compared holds the same score. With fewer than two
+scored quarters there is no trend.
 
-Reserve cover is compared with **the same source's figure one year before its own date**, never by
-calendar lookup: Oxford repeats an annual figure across every month, so a calendar comparison
-compared each market with itself and reported Stable by construction.
+The cards headed "against a year earlier" in the Sovereign, Reserves and Currency sections answer a
+narrower question - did this one indicator move over the year - and do not set the trend.
 
 **Appetite tier** - the process consequence, from the composite and the trend:
 

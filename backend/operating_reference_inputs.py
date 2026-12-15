@@ -99,8 +99,11 @@ RESERVES_PRIMARY = "OXFORD_ECONOMICS"
 # The indicators the composite is built from, for the profile's "Role" column.
 # The rating itself is read from sovereign_rating_observations, not from an
 # indicator row, so SOVEREIGN_RISK (the workbook's transcribed label) is NOT
-# listed: it no longer scores anything.
-INPUT_INDICATORS = ("POLITICAL_STABILITY_WGI", "SOVEREIGN_RATING_CREDR",
+# listed: it no longer scores anything. Nor is SOVEREIGN_RATING_CREDR: rule 2
+# replaced the Oxford fallback with the IMF debt-distress rating, so Oxford's
+# average is shown and never scored [corrected 2026-12-15 - the profile's
+# Overview still counted it as feeding the composite].
+INPUT_INDICATORS = ("POLITICAL_STABILITY_WGI",
                     "REPATRIATION_RISK_SCORE",
                     "RESERVES_MONTHS_IMPORT", "RESERVES_MONTHS_IMPORT_GS",
                     "FX_RATE_USD", "CONVERTIBILITY_JUDGEMENT", "TRANSFER_JUDGEMENT",

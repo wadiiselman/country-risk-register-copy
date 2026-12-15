@@ -159,6 +159,7 @@ from backend.scoring.trend import (
 # so it is added explicitly rather than relying on how this is launched.
 sys.path.append(os.path.dirname(os.path.abspath(__file__)))
 import methodology  # noqa: E402  frontend/methodology.py
+import welcome  # noqa: E402  frontend/welcome.py
 
 # Setup Page Configuration
 st.set_page_config(
@@ -480,6 +481,11 @@ def run_query(query, params=None):
         return pd.read_sql_query(query, conn, params=params)
     finally:
         conn.close()
+
+
+# The welcome screen, once per browser tab [user, 2026-12-15]. Sent as early as
+# the query helper exists, so the page loads behind it.
+welcome.show(st, run_query("SELECT iso_code FROM countries;")["iso_code"])
 
 def run_command(sql, params=None):
     conn = get_db_connection()
@@ -1391,8 +1397,6 @@ def _rating_band_markdown(bands, scale_rows):
         ordered = sorted(by_score[score], key=lambda r: notch[r])
         label = ordered[0] if len(ordered) == 1 else f"{ordered[-1]} to {ordered[0]}"
         lines.append(f"| **{score:.0f}** | {label} |")
-    lines.append("| **1** | no agency action since the eligibility floor, "
-                 "and no Oxford equivalence |")
     return "\n".join(lines)
 
 
@@ -2080,9 +2084,10 @@ if page == "All Countries":
             f"{EXPROPRIATION_CAP}\n\n"
             "**Sovereign**\n\n"
             "- **Rating** and **Rating basis** \N{EM DASH} the rating the score is built on, and "
-            "where it came from: *Agency, current* (an agency acted inside the eligibility "
-            "window), *Agency, in window*, *Agency, out of date*, *IMF debt distress* (rule 2's "
-            "fallback where no agency rating is current), *Oxford CREDR*, *Analyst entry*, or "
+            "where it came from: *Agency, current* (an agency acted in the last three months, so "
+            "only those recent actions are compared), *Agency, in window* (the weakest rating "
+            "still inside the currency window), *IMF debt distress* (rule 2's "
+            "fallback where no agency rating is current), *Analyst entry*, or "
             "*Political stability alone* where nothing rates the sovereign at all\n"
             "- **Political stability** \N{EM DASH} the World Bank governance score, 0\N{EN DASH}100\n"
             "- **Sovereign** \N{EM DASH} ROUNDDOWN of the average of the rating band and political "
@@ -2494,6 +2499,14 @@ elif page == "Country Risk Profile":
         # "what do we actually have, and can I trace it" - which is the
         # question the rest of the page cannot answer because each section
         # only sees its own indicators.
+        #
+        # The IMF debt-distress rating scores a market only where no agency
+        # rating is current (rule 2), so whether it is an input is this
+        # market's own fact, read from the composite's components.
+        _rating_basis_here = (((_or_inputs or {}).get("components") or {})
+                              .get("rating") or {}).get("basis")
+        _scored_codes = OR_INPUT_INDICATORS + (
+            ("LIC_DSA_RISK",) if _rating_basis_here == "LIC_DSA" else ())
         ov_df = run_query(
             """
             -- MEASURED FIRST, then newest. The previous version took
@@ -2549,10 +2562,10 @@ elif page == "Country Risk Profile":
             LEFT JOIN data_sources ds ON ds.code = sim.source_code
             WHERE r.rn = 1
             ORDER BY "Role" DESC, idef.name;
-            """.replace("{or_inputs}", ",".join("?" for _ in OR_INPUT_INDICATORS)),
+            """.replace("{or_inputs}", ",".join("?" for _ in _scored_codes)),
             # country binds inside the CTE, so it comes first and once; the
             # Operating Reference input list binds in the CASE after it.
-            (selected_country_code, *OR_INPUT_INDICATORS)
+            (selected_country_code, *_scored_codes)
         )
 
         # Values are mixed by nature - 3.6666 sits beside "B-" and "Low" -
@@ -2681,8 +2694,7 @@ elif page == "Country Risk Profile":
                 "stands.")
         # The selection rule's own constants, so the words on screen
         # follow the rule rather than restate it.
-        from backend.scoring.sovereign_selection import (
-            RECENCY_WINDOW_DAYS, VINTAGE_FLOOR)
+        from backend.scoring.sovereign_selection import RECENCY_WINDOW_DAYS
 
         # SPEC section 3's history window. Actions before this still load: the
         # one immediately before it anchors the first in-window transition, so
@@ -3132,15 +3144,24 @@ elif page == "Country Risk Profile":
 
         with st.expander("How to read this section", expanded=False):
             notes = [
-                f"**How the score is chosen:** the weakest agency rating. Ratings "
-                f"last acted on before {VINTAGE_FLOOR.year} are marked **old** and "
-                f"not used. Where any agency has acted within the last "
+                "**How the score is chosen:** the weakest current agency rating. A "
+                "rating is current when the agency acted within the last "
+                + (f"{_cm} months" if _cm else "eligibility window")
+                + ". Where any agency has acted within the last "
                 f"{round(RECENCY_WINDOW_DAYS / 30)} months, only those recent "
-                f"ratings are compared. With no current rating the market scores "
-                f"'Old'; with none at all, 'NA'."
+                "ratings are compared. With no current rating the IMF's LIC-DSA risk "
+                "of debt distress stands in; with neither, the sovereign dimension "
+                "rests on political stability alone."
             ]
-            if selection is not None:
-                notes.append(f"**This market:** {selection.rationale}")
+            notes.append(
+                "**This market:** "
+                + (f"{_r['value']}, {_basis_text.get(_basis, _basis)}"
+                   + (f" ({_r['agency']})" if _r.get("agency") else "")
+                   + (f", dated {_r['as_of_date']}" if _r.get("as_of_date") else "")
+                   + f" \N{EM DASH} scores {_r['score']}."
+                   if _r.get("score") is not None else
+                   "no current agency rating and no IMF LIC-DSA, so political "
+                   "stability alone."))
             notes.append(
                 "**Agency chart:** each line steps when the agency acts; hover a point "
                 "for the rating and outlook. Click a source in the legend to hide it, "
@@ -3671,17 +3692,20 @@ elif page == "Country Risk Profile":
                 "different measure, not a second opinion: the two can differ by several "
                 "months for the same country and year, in either direction.\n\n"
                 "**Pooled reserves.** WAEMU members hold their reserves at the BCEAO, "
-                "CEMAC members at the BEAC. A national figure for a member is not a "
-                "national fact, so none stands; the analyst can "
-                "enter the union-level cover.\n\n"
+                "CEMAC members at the BEAC. A member's figure is therefore a national "
+                "estimate: it is shown and scored like any other market's, with that "
+                "caveat beside it, and the analyst can enter the union-level cover "
+                "instead.\n\n"
                 "**Calculated \N{EM DASH} TradingEconomics**: foreign-currency reserves / "
                 "(imports of goods / 12), with TradingEconomics' reserves where it "
                 "publishes them and Oxford's otherwise. Display only.\n\n"
                 "**IMF ratio (ARA)** \N{EM DASH} the IMF's own \"Reserve/(Import/12)\" from "
                 "its reserve-adequacy dataset: annual, nine register markets, "
                 "additional information only.\n\n"
-                f"The reserves score is half of the external & currency dimension, with the worst {DEPRECIATION_WINDOW_MONTHS}-month "
-                "depreciation."
+                "The reserves score is half of the external & currency dimension. The other "
+                "half is the currency score, the rounded-down average of the worst "
+                f"{DEPRECIATION_WINDOW_MONTHS}-month and the cumulative {_dep36_months()}-month "
+                "depreciation scores."
             )
     with tab_cur:
         _edit_button("FX_CONVERTIBILITY_RISK", "FX convertibility / volatility")
@@ -4271,7 +4295,7 @@ elif page == "Country Risk Profile":
                 notes.append(
                     "**Two independent compilations**, so agreement between them is "
                     "evidence rather than an echo. Frankfurter v2 draws on 86 central "
-                    "banks and carries all 22 of this register's currencies DAILY, which "
+                    "banks and carries every currency in this register DAILY, which "
                     "is what makes the volatility measure possible at all \N{EM DASH} the "
                     "IMF's series is month-end, and a monthly series can only support "
                     "the \u221a12 approximation. Click a legend entry to hide a source, "
@@ -6074,7 +6098,8 @@ elif page == "Data Ingestion Audit":
             ("World Bank",
              "backend.ingestion.world_bank", "WorldBankIngestor",
              "WORLD_BANK", "observations",
-             "GDP growth and inflation, annual."),
+             "GDP growth and inflation, annual, for context; and the WDI months of import "
+             "cover, one of the fallbacks for reserve cover."),
             ("World Bank WGI",
              "backend.ingestion.wgi", "WGIIngestor",
              "WORLD_BANK_WGI", "observations",
@@ -6083,7 +6108,9 @@ elif page == "Data Ingestion Audit":
             ("Oxford Economics",
              "backend.ingestion.oxford_economics", "OxfordEconomicsIngestor",
              "OXFORD_ECONOMICS", "observations",
-             "FX reserves in months of import cover, quarterly. Needs OE_API_KEY in .env."),
+             "FX reserves in months of import cover - the primary reserves source. Also the "
+             "reserve stock and Oxford's own risk ratings, shown for context. Needs "
+             "OE_API_KEY in .env."),
             ("TradingEconomics",
              "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor",
              "TRADING_ECONOMICS", "ratings",
@@ -6103,12 +6130,13 @@ elif page == "Data Ingestion Audit":
             ("IMF FX",
              "backend.ingestion.imf_er", "ImfExchangeRateIngestor",
              "IMF_ER", "observations",
-             "Exchange rates, monthly. Feeds the volatility measure."),
+             "Official exchange rates, monthly. The fallback and cross-check for the "
+             "depreciation and volatility measures."),
             ("Frankfurter",
              "backend.ingestion.frankfurter", "FrankfurterIngestor",
              "FRANKFURTER", "observations",
-             "Exchange rates, DAILY, 86 central banks. PRIMARY FX source - its "
-             "daily publication is what makes the volatility measure possible."),
+             "Exchange rates, DAILY, 86 central banks. PRIMARY FX source: the two "
+             "scored depreciations and the volatility are both measured on it."),
             ("FRED",
              "backend.ingestion.fred", "FredIngestor",
              "FRED", "observations",

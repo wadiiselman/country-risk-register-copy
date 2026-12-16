@@ -71,8 +71,8 @@ apart from measurements everywhere and drawn dashed.
 
 ## Quick start
 
-> **Installing it for someone who does not use a terminal?** Follow
-> **[SETUP_GUIDE.md](SETUP_GUIDE.md)** — Python, Git, clone, a desktop icon, done.
+> **Setting it up on a new PC?** The detailed steps are in **[final_setup.md](final_setup.md)** —
+> Python, Git, clone, a desktop icon.
 
 Requires **Python 3.11 or newer**. In a terminal (PowerShell on Windows), in this folder:
 

@@ -4,6 +4,7 @@ load_dotenv()
 import streamlit as st
 import pandas as pd
 import datetime
+import time
 import plotly.express as px
 import plotly.graph_objects as go
 import sys
@@ -53,6 +54,8 @@ from backend.scoring.quarter_history import (
     countdown as quarter_countdown,
     recent_quarters,
 )
+from backend import refresh
+from backend.ingestion.registry import SOURCES as INGESTION_SOURCES
 from backend.source_health import source_health
 from backend.configurations import (
     DEFAULT_NAME as CONFIG_DEFAULT_NAME,
@@ -420,6 +423,18 @@ st.markdown(
         color: var(--text-muted);
         margin-bottom: 1.5rem;
         font-size: 0.85rem;
+    }
+
+    /* The background refresh line stays in view while the page scrolls. Both of
+       its wrappers: the fragment that redraws it adds one of its own, and only
+       the outer one sits in the full-height column. Blurred rather than filled,
+       because the page colour follows Streamlit's own theme setting. */
+    [data-testid="stLayoutWrapper"]:has(.st-key-refresh_notice) {
+        position: sticky;
+        top: 3.75rem;
+        z-index: 900;
+        border-radius: 8px;
+        backdrop-filter: blur(14px);
     }
 
     </style>
@@ -1464,6 +1479,101 @@ def _reserves_resolutions():
     finally:
         conn.close()
 
+
+# ---- The background refresh [user, 2026-12-15] -----------------------------
+#
+# Opening the dashboard starts backend/refresh.py as a SEPARATE PROCESS when a
+# source is due, and the page never waits for it. The figures on screen are the
+# cached ones until the analyst presses "Update the page": nothing moves while she
+# is reading or typing.
+@st.cache_resource
+def _refresh_shown():
+    """The newest refresh whose data this server already shows, as {"id": n}.
+
+    Read once, before this server starts a refresh of its own: what finished
+    earlier was read by the first page load, because every cache starts empty.
+    """
+    conn = get_db_connection()
+    try:
+        row = refresh.latest(conn)
+    finally:
+        conn.close()
+    return {"id": row["id"] if row else 0}
+
+
+def _start_refresh(started_by, everything=False):
+    conn = get_db_connection()
+    try:
+        row = refresh.latest(conn)
+    finally:
+        conn.close()
+    st.session_state["_refresh_before"] = row["id"] if row else 0
+    refresh.start_in_background(started_by, everything)
+    # The process needs a moment to take its lock; until then the page must
+    # already say that a refresh is on its way, and keep looking.
+    st.session_state["_refresh_started"] = time.time()
+
+
+def _refresh_starting():
+    return time.time() - st.session_state.get("_refresh_started", 0) < REFRESH_START_SECONDS
+
+
+REFRESH_START_SECONDS = 12
+REFRESH_POLL_SECONDS = 3
+
+st.session_state.setdefault("_refresh_seen", _refresh_shown()["id"])
+# Once per tab and per day: a tab left open overnight asks again in the morning.
+if st.session_state.get("_refresh_asked") != datetime.date.today():
+    st.session_state["_refresh_asked"] = datetime.date.today()
+    if refresh.automatic() and not refresh.is_running():
+        _rf_conn = get_db_connection()
+        try:
+            _rf_work = refresh.has_work(_rf_conn)
+        finally:
+            _rf_conn.close()
+        if _rf_work:
+            _start_refresh("OPENED")
+
+
+def _refresh_notice():
+    """One line at the top, redrawn on its own while a refresh runs."""
+    conn = get_db_connection()
+    try:
+        row = refresh.latest(conn)
+    finally:
+        conn.close()
+    running = refresh.is_running()
+    if not running and _refresh_starting() and (
+            row is None or row["id"] <= st.session_state.get("_refresh_before", 0)):
+        running = True
+    said = refresh.notice(row, running, st.session_state["_refresh_seen"])
+    if said is None:
+        # An explicit blank replaces the old line at once; left alone, it would
+        # stay on screen, faded, until the whole page has been redrawn.
+        st.empty()
+        return
+    with st.container(key="refresh_notice"):
+        if said["kind"] == "running":
+            st.info(said["text"], icon="\N{HOURGLASS WITH FLOWING SAND}")
+        elif said["kind"] == "problem":
+            st.warning(said["text"])
+        else:
+            _rn1, _rn2 = st.columns([5, 1], vertical_alignment="center")
+            _rn1.success(said["text"], icon="\N{WHITE HEAVY CHECK MARK}")
+            if _rn2.button("Update the page", type="primary", key="refresh_update",
+                           width="stretch"):
+                # Every cached read, so no table keeps yesterday's figure beside
+                # today's. The page, the market and the filters stay where they are.
+                st.cache_data.clear()
+                _refresh_shown()["id"] = row["id"]
+                st.session_state["_refresh_seen"] = row["id"]
+                st.rerun()
+
+
+# It looks again by itself only while there is something to wait for.
+_refresh_active = refresh.is_running() or _refresh_starting()
+st.fragment(_refresh_notice,
+            run_every=REFRESH_POLL_SECONDS if _refresh_active else None)()
 
 # HEADER
 st.markdown(
@@ -5281,7 +5391,8 @@ elif page == "Signals":
                     _before = read_snapshot(_rconn, selected_methodology, _stamps[1])
                     _before_day = _stamps[1][:10]
                     _compare_note = (f"{_stamps[1][:16].replace('T', ' ')} \N{RIGHTWARDS ARROW} "
-                                     f"{_stamps[0][:16].replace('T', ' ')} UTC")
+                                     f"{_stamps[0][:16].replace('T', ' ')} UTC. A refresh that "
+                                     "moved no score and no scored figure is not counted")
             else:
                 _q = _quarters[_modes.index(_mode) - 1]
                 _before = read_quarter_as_snapshot(_rconn, selected_methodology, _q)
@@ -6090,110 +6201,9 @@ elif page == "Data Ingestion Audit":
         # TradingEconomics, httpx for the rest), and a missing one would
         # otherwise take down the whole dashboard at import time instead of
         # failing the single button that needs it.
-        # (label, module, class, source_code, blurb). "ratings" marks a
-        # source that writes sovereign_rating_observations instead of
-        # quantitative_observations - counting the wrong table would report
-        # 0 new rows on a run that actually worked.
-        INGESTORS = [
-            ("World Bank",
-             "backend.ingestion.world_bank", "WorldBankIngestor",
-             "WORLD_BANK", "observations",
-             "GDP growth and inflation, annual, for context; and the WDI months of import "
-             "cover, one of the fallbacks for reserve cover."),
-            ("World Bank WGI",
-             "backend.ingestion.wgi", "WGIIngestor",
-             "WORLD_BANK_WGI", "observations",
-             "Governance scores, annual. Political stability feeds the sovereign dimension; regulatory quality and rule of law, the regulatory dimension."),
-
-            ("Oxford Economics",
-             "backend.ingestion.oxford_economics", "OxfordEconomicsIngestor",
-             "OXFORD_ECONOMICS", "observations",
-             "FX reserves in months of import cover - the primary reserves source. Also the "
-             "reserve stock and Oxford's own risk ratings, shown for context. Needs "
-             "OE_API_KEY in .env."),
-            ("TradingEconomics",
-             "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor",
-             "TRADING_ECONOMICS", "ratings",
-             "Sovereign ratings, S&P. No Fitch, and Moody's no longer appears on "
-             "its pages."),
-            ("Wikipedia ratings",
-             "backend.ingestion.wikipedia_ratings", "WikipediaRatingsIngestor",
-             "WIKIPEDIA", "ratings",
-             "S&P, Moody's and Fitch from Wikipedia's dated, cited list - the feed "
-             "of Fitch and Moody's. Undated or off-scale ratings are refused; a "
-             "jump of more than the seeded notches is held for review."),
-            ("IMF",
-             "backend.ingestion.imf_il", "ImfInternationalLiquidityIngestor",
-             "IMF_IL", "observations",
-             "FX reserves in US\\$, monthly. Free, no key. Cross-checks Oxford. "
-             "Coverage is counted live in the column to the right."),
-            ("IMF FX",
-             "backend.ingestion.imf_er", "ImfExchangeRateIngestor",
-             "IMF_ER", "observations",
-             "Official exchange rates, monthly. The fallback and cross-check for the "
-             "depreciation and volatility measures."),
-            ("Frankfurter",
-             "backend.ingestion.frankfurter", "FrankfurterIngestor",
-             "FRANKFURTER", "observations",
-             "Exchange rates, DAILY, 86 central banks. PRIMARY FX source: the two "
-             "scored depreciations and the volatility are both measured on it."),
-            ("FRED",
-             "backend.ingestion.fred", "FredIngestor",
-             "FRED", "observations",
-             "Ready-made months of cover (IMF AFRREO, goods AND services), plus "
-             "reserves and imports. Per-country series ids. Needs FRED_API_KEY "
-             "in .env."),
-            ("TradingEconomics macro",
-             "backend.ingestion.trading_economics_macro", "TradingEconomicsMacroIngestor",
-             "TRADING_ECONOMICS_MACRO", "observations",
-             "Reserves and imports of goods, stored as published in each market's "
-             "own currency. Display only. Scraped."),
-            ("IMF DataMapper",
-             "backend.ingestion.imf_datamapper", "ImfDataMapperIngestor",
-             "IMF_DATAMAPPER", "observations",
-             "The IMF's own Reserve/(Import/12) ratio, annual. "
-             "Additional information only. Free, no key."),
-        ]
-
-        _COUNT_SQL = {
-            "observations": (
-                "SELECT COUNT(*) AS n FROM quantitative_observations qo "
-                "JOIN source_indicator_mappings sim "
-                "  ON qo.source_indicator_mapping_id = sim.id "
-                "WHERE sim.source_code = ?;"
-            ),
-            "ratings": (
-                "SELECT COUNT(*) AS n FROM sovereign_rating_observations "
-                "WHERE source_code = ?;"
-            ),
-
-        }
-
-        def _run_ingestor(module_path, class_name, source_code, writes):
-            """Run one ingestor and report what the run actually recorded.
-
-            Success is read back from ingestion_runs, not inferred from the
-            absence of an exception: BaseIngestor.run_sync catches its own
-            failures and writes status FAILED, so a green message based on
-            "no exception reached me" would be a lie for exactly the runs
-            worth knowing about.
-            """
-            import importlib
-
-            count_sql = _COUNT_SQL[writes]
-            before = run_query(count_sql, (source_code,))["n"].iloc[0]
-
-            module = importlib.import_module(module_path)
-            getattr(module, class_name)().run_sync()
-
-            after = run_query(count_sql, (source_code,))["n"].iloc[0]
-
-            run = run_query(
-                "SELECT id, status, retrieved_at, raw_payload_ref FROM ingestion_runs "
-                "WHERE source_code = ? ORDER BY retrieved_at DESC LIMIT 1;",
-                (source_code,),
-            )
-            return run, int(after - before)
+        #
+        # The list is backend/ingestion/registry.py, shared with the background
+        # refresh and run_setup.py, so no source can be in one and not another.
 
         # ---- Refresh everything, then recalculate ---------------------------
         #
@@ -6202,9 +6212,10 @@ elif page == "Data Ingestion Audit":
         # is running. It is the action the quarter-end countdown above asks for, so
         # it sits next to it.
         #
-        # The per-source buttons below stay. This runs them all in order using the
-        # same helper, so a run started here is logged, counted and reported exactly
-        # as a single-source run is - there is no second path that could disagree.
+        # [2026-12-15] It starts the same background process that opening the
+        # dashboard starts (backend/refresh.py), for every source instead of the
+        # ones that are due, so the page stays usable meanwhile. The per-source
+        # buttons below go through the same run_source.
         with _refresh_box:
             _quarter_countdown_notice()
 
@@ -6216,9 +6227,9 @@ elif page == "Data Ingestion Audit":
             # day it happens, without reading the run log. Thresholds and
             # retirement are seed data (data_sources), the states are
             # backend/source_health.py.
+            _health_sources = run_query("SELECT * FROM data_sources;")
             _health = source_health(
-                run_query("SELECT code, name, refresh_expected_days, retired_on "
-                          "FROM data_sources;").to_dict("records"),
+                _health_sources.to_dict("records"),
                 run_query("SELECT source_code, status, retrieved_at "
                           "FROM ingestion_runs;").to_dict("records"),
                 datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None))
@@ -6245,13 +6256,18 @@ elif page == "Data Ingestion Audit":
                       "NEVER_RUN": "\N{WHITE CIRCLE} Never run",
                       "OK": "\N{WHITE HEAVY CHECK MARK} OK",
                       "RETIRED": "\N{BLACK SQUARE FOR STOP} Discontinued"}
+            _every = (dict(zip(_health_sources["code"],
+                               _health_sources["refresh_every_days"]))
+                      if "refresh_every_days" in _health_sources else {})
             with st.expander("Source health", expanded=bool(_failing)):
                 _health_df = pd.DataFrame([{
                     "Source": h["name"],
                     "State": _icons[h["state"]],
                     "Last successful run": h["last_success"] or "",
                     "Days since": h["days_since_success"],
-                    "Expected every (days)": h["refresh_expected_days"],
+                    "Refreshes every (days)": (
+                        None if h["state"] == "RETIRED" else _every.get(h["code"])),
+                    "Overdue after (days)": h["refresh_expected_days"],
                     "What it means": h["message"],
                 } for h in _health])
                 st.dataframe(_health_df, width="stretch", hide_index=True)
@@ -6259,85 +6275,49 @@ elif page == "Data Ingestion Audit":
                                 sheet_name="Source health")
 
             _rc1, _rc2 = st.columns([1, 3])
+            _busy = refresh.is_running() or _refresh_starting()
             _go = _rc1.button("\N{CLOCKWISE OPEN CIRCLE ARROW} Refresh all sources "
                               "and recalculate", type="primary",
-                              key="refresh_everything")
+                              key="refresh_everything", disabled=_busy)
             _rc2.caption(
-                f"Runs all {len(INGESTORS)} ingestors in order, then recalculates every "
-                "market's composite and records it against the current quarter. Takes "
-                "several minutes: the scrapers fetch one market at a time. A source that "
-                "fails does not stop the others \N{EM DASH} it is reported here and in the "
-                "run log below.")
+                f"Runs all {len(INGESTION_SOURCES)} sources in the background, then "
+                "recalculates every market's composite and records it against the current "
+                "quarter. Takes several minutes; you can keep using the dashboard, and the "
+                "line at the top of the page says when it is done. "
+                + ("Opening the dashboard also refreshes, by itself, the sources that are "
+                   "due \N{EM DASH} how often is in Source health." if refresh.automatic()
+                   else "The automatic refresh at opening is switched off (AUTO_REFRESH in "
+                        ".env)."))
             if _go:
-                _results = []
-                _log = st.empty()
-                _bar = st.progress(0.0)
-                for _n, (_label, _module, _cls, _code, _writes, _blurb) in enumerate(INGESTORS):
-                    _log.caption(f"Running **{_label}** \N{HORIZONTAL ELLIPSIS} "
-                                 f"({_n + 1} of {len(INGESTORS)})")
-                    try:
-                        _run, _added = _run_ingestor(_module, _cls, _code, _writes)
-                        _status = (_run["status"].iloc[0] if not _run.empty else "UNKNOWN")
-                        _detail = ""
-                        if _status != "SUCCESS" and not _run.empty:
-                            _detail = str(_run["raw_payload_ref"].iloc[0] or "")[:400]
-                    except Exception as _err:            # a missing dependency, a bad key
-                        _status, _added, _detail = "FAILED", 0, f"{type(_err).__name__}: {_err}"
-                    _results.append({"Source": _label, "Result": _status,
-                                     "New rows": _added, "Detail": _detail})
-                    _bar.progress((_n + 1) / len(INGESTORS))
-                _log.empty()
-
-                # Recalculate from what was just ingested, and write the current
-                # quarter. record_quarter REPLACES that quarter's rows, so running
-                # this twice in one quarter leaves one row per market, the newer.
-                _conn = get_db_connection()
-                try:
-                    _engine = calculate_operating_reference(
-                        datetime.date.today(), selected_methodology, conn=_conn)
-                    _gathered = gather_operating_reference(_conn)
-                    _quarter = record_quarter(_conn, selected_methodology, _gathered)
-                    # A refresh can BACKFILL: a source that starts publishing a
-                    # finer series adds points dated inside quarters already
-                    # recorded. The history is a reconstruction from dated data, so
-                    # every quarter in the window is recomputed rather than left
-                    # describing data the register no longer holds.
-                    _rebuilt = ensure_history(_conn, selected_methodology,
-                                              rebuild=True)
-                    # What Signals compares: this calculation, kept, against the
-                    # one before it (backend/score_snapshots.py).
-                    record_snapshot(_conn, selected_methodology, _gathered)
-                finally:
-                    _conn.close()
-                _operating_reference_all.clear()
-                _by_source_all.clear()
-                _quarterly_trends.clear()
-                _reserves_resolutions.clear()
-                _fx_volatility_all.clear()
-                _signals_all.clear()
-                run_query.clear()
-
-                _failed = [r for r in _results if r["Result"] != "SUCCESS"]
-                _rows_added = sum(r["New rows"] for r in _results)
-                if _failed:
-                    st.warning(
-                        f"**{len(_failed)} of {len(_results)} sources failed.** The rest "
-                        f"ran: {_rows_added} new observations. Scores were recalculated "
-                        "from what the register holds, which now includes everything that "
-                        "did arrive.")
+                if refresh.is_running():
+                    st.toast("A refresh is already running.")
                 else:
-                    st.success(f"All {len(_results)} sources ran \N{EM DASH} "
-                               f"{_rows_added} new observations.")
-                st.info(
-                    f"Recalculated: **{len(_engine['stored'])}** markets scored, "
-                    f"**{len(_engine['incomplete'])}** incomplete, recorded against "
-                    f"**{_quarter}**, and {len(_rebuilt)} quarter(s) of history "
-                    f"rebuilt from the data as it now stands.")
-                st.dataframe(pd.DataFrame(_results), width="stretch", hide_index=True)
-                st.caption(
-                    "A failure here is also a row in the run log below, with its "
-                    "traceback in the raw payload \N{EM DASH} nothing about a failed run "
-                    "is only on this screen.")
+                    _start_refresh("BUTTON", everything=True)
+                st.rerun()
+
+            # What the last refresh did. Read from the database, not from this
+            # session: it may have run from another tab, or while this was closed.
+            _rconn2 = get_db_connection()
+            try:
+                _last_refresh = refresh.latest(_rconn2)
+            finally:
+                _rconn2.close()
+            if _last_refresh and _last_refresh["results"]:
+                _missed = [r for r in _last_refresh["results"] if r["status"] != "SUCCESS"]
+                with st.expander(
+                        "Last refresh \N{EM DASH} "
+                        + str(_last_refresh["started_at"])[:16].replace("T", " ") + " UTC, "
+                        + f"{len(_last_refresh['results']) - len(_missed)} of "
+                        + f"{_last_refresh['total']} sources",
+                        expanded=bool(_missed) and not _busy):
+                    st.dataframe(pd.DataFrame([{
+                        "Source": r["label"], "Result": r["status"],
+                        "New rows": r["added"], "Detail": r["detail"],
+                    } for r in _last_refresh["results"]]), width="stretch", hide_index=True)
+                    st.caption(
+                        "A failure here is also a row in the run log below, with its "
+                        "traceback in the raw payload. A source that fails does not stop "
+                        "the others.")
 
 
         # ONE ROW PER SOURCE, not five columns side by side.
@@ -6385,7 +6365,9 @@ elif page == "Data Ingestion Audit":
             col.markdown(f"**{label}**" if label else "")
         st.markdown("<hr style='margin:2px 0 8px 0'>", unsafe_allow_html=True)
 
-        for label, module_path, class_name, source_code, writes, blurb in INGESTORS:
+        for _source in INGESTION_SOURCES:
+            label, source_code, writes = _source.label, _source.code, _source.writes
+            blurb = _source.blurb
             c_name, c_feeds, c_cov, c_run, c_btn = st.columns([3, 4, 2, 3, 2])
             c_name.markdown(f"**{label}**")
             c_feeds.caption(blurb)
@@ -6402,28 +6384,25 @@ elif page == "Data Ingestion Audit":
                             row["status"], "\N{HOURGLASS WITH FLOWING SAND}")
                 c_run.caption(f"{icon} {str(row['retrieved_at'])[:16].replace('T', ' ')}")
 
-            if c_btn.button("Run", key=f"sync_{source_code}", width="stretch"):
-                with st.spinner(f"{label}: calling the API and writing observations..."):
+            if c_btn.button("Run", key=f"sync_{source_code}", width="stretch",
+                            disabled=_busy):
+                _one = refresh.RefreshLock()
+                if not _one.acquire():
+                    st.warning("A refresh is already running.")
+                else:
                     try:
-                        run, inserted = _run_ingestor(
-                            module_path, class_name, source_code, writes)
-                    except Exception as exc:
-                        st.error(f"{label} sync failed: {exc}")
-                    else:
-                        if run.empty:
-                            st.warning(f"{label}: no ingestion run was recorded.")
-                        elif run["status"].iloc[0] == "SUCCESS":
-                            st.success(
-                                f"{label}: success \N{EM DASH} {inserted} new "
-                                f"{'rating' if writes == 'ratings' else 'observation'}(s)."
-                            )
-                        else:
-                            st.error(f"{label}: finished with status "
-                                     f"{run['status'].iloc[0]}. See the log below.")
-                        if not run.empty:
-                            with st.popover("Run log"):
-                                st.code(run["raw_payload_ref"].iloc[0] or "No payload logged.")
+                        with st.spinner(f"{label}: calling the API and writing "
+                                        "observations..."):
+                            _ran = refresh.run_source(_source)
+                    finally:
+                        _one.release()
+                    run_query.clear()
+                    if _ran["status"] == "SUCCESS":
+                        st.toast(f"{label}: success \N{EM DASH} {_ran['added']} new "
+                                 f"{'rating' if writes == 'ratings' else 'observation'}(s).")
                         st.rerun()
+                    else:
+                        st.error(f"{label}: {_ran['status']}. {_ran['detail']}")
 
         st.caption(
             "Every ingestor writes observations only. Nothing here changes what the register "

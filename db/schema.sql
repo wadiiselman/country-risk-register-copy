@@ -65,6 +65,9 @@ CREATE TABLE data_sources (
     -- a source whose last SUCCESSFUL run is older than this is OVERDUE on the
     -- audit page; NULL means never overdue.
     refresh_expected_days INTEGER,
+    -- How often the BACKGROUND refresh (backend/refresh.py) runs this source, in
+    -- days, seed data [2026-12-15]. NULL: only when someone asks for it.
+    refresh_every_days INTEGER,
     -- Set when the source itself is gone (TheGlobalEconomy, HTTP 410). A retired
     -- source is not run; its row stays because its observations reference it.
     retired_on  TEXT
@@ -209,6 +212,23 @@ CREATE TABLE ingestion_runs (
     retrieved_at        TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
     raw_payload_ref     TEXT,
     status              TEXT NOT NULL
+) STRICT;
+
+-- One row per refresh of several sources [2026-12-15] - backend/refresh.py. It is
+-- how the dashboard, a separate process, knows that a refresh is running, how far
+-- it has got and what it did. `results` is JSON, one entry per source.
+-- A RUNNING row whose refresh lock nobody holds was interrupted.
+CREATE TABLE refresh_runs (
+    id                  INTEGER PRIMARY KEY,
+    started_at          TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+    finished_at         TEXT,
+    started_by          TEXT NOT NULL,
+    status              TEXT NOT NULL,
+    total               INTEGER NOT NULL DEFAULT 0,
+    done                INTEGER NOT NULL DEFAULT 0,
+    step                TEXT,
+    results             TEXT,
+    scores_changed      INTEGER
 ) STRICT;
 
 -- is_forecast distinguishes a MEASURED value from a PROJECTED one.

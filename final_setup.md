@@ -243,7 +243,11 @@ python -m streamlit run frontend/app.py
 
 Or double-click the **Country Risk Dashboard** icon on the desktop (Step 8).
 
-**To refresh the market data**, either press **Refresh all sources and recalculate** at the top of
+**The market data refreshes by itself**: each time the dashboard opens, the sources that are due are
+refreshed in the background. When the line at the top says *The update is done*, click **Update the
+page**.
+
+**To refresh every source at once**, either press **Refresh all sources and recalculate** at the top of
 the *Data Ingestion Audit* page, or run `python run_setup.py` again in a terminal. Both run every
 source, recalculate the scores, and record them against the current quarter.
 

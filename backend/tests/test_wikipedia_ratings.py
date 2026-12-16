@@ -172,5 +172,5 @@ def test_seed_defines_the_source_and_the_threshold(seeded_db):
 
 
 def test_it_runs_with_everything_else():
-    from run_setup import SOURCES
-    assert "WIKIPEDIA" in {s[3] for s in SOURCES}
+    from backend.ingestion.registry import SOURCES
+    assert "WIKIPEDIA" in {s.code for s in SOURCES}

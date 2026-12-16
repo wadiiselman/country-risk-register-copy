@@ -41,22 +41,6 @@ ENV_TEMPLATE = ROOT / ".env.example"
 # and the scored inputs must have a value on the date that is scored.
 SCORING_DATE = "2026-06-01"
 
-# (label, module, class, source code, env key or None). Order matters only for
-# speed of feedback: the quick, keyless sources first.
-SOURCES = [
-    ("World Bank - GDP, inflation", "backend.ingestion.world_bank", "WorldBankIngestor", "WORLD_BANK", None),
-    ("World Bank - governance (WGI)", "backend.ingestion.wgi", "WGIIngestor", "WORLD_BANK_WGI", None),
-    ("IMF - reserves", "backend.ingestion.imf_il", "ImfInternationalLiquidityIngestor", "IMF_IL", None),
-    ("IMF - exchange rates", "backend.ingestion.imf_er", "ImfExchangeRateIngestor", "IMF_ER", None),
-    ("IMF - DataMapper ratio", "backend.ingestion.imf_datamapper", "ImfDataMapperIngestor", "IMF_DATAMAPPER", None),
-    ("Frankfurter - daily FX", "backend.ingestion.frankfurter", "FrankfurterIngestor", "FRANKFURTER", None),
-    ("TradingEconomics - ratings", "backend.ingestion.trading_economics", "TradingEconomicsRatingsIngestor", "TRADING_ECONOMICS", None),
-    ("Wikipedia - ratings (S&P, Moody's, Fitch)", "backend.ingestion.wikipedia_ratings", "WikipediaRatingsIngestor", "WIKIPEDIA", None),
-    ("TradingEconomics - reserves & imports", "backend.ingestion.trading_economics_macro", "TradingEconomicsMacroIngestor", "TRADING_ECONOMICS_MACRO", None),
-    ("Oxford Economics", "backend.ingestion.oxford_economics", "OxfordEconomicsIngestor", "OXFORD_ECONOMICS", "OE_API_KEY"),
-    ("FRED", "backend.ingestion.fred", "FredIngestor", "FRED", "FRED_API_KEY"),
-]
-
 KEYS = [
     ("OE_API_KEY", "Oxford Economics API key"),
     ("FRED_API_KEY", "FRED API key (free at fredaccount.stlouisfed.org)"),
@@ -233,12 +217,23 @@ def main():
         return
 
     say("\n3. Loading data - about 15 to 20 minutes; each source is independent")
+    # The same list the dashboard refreshes (backend/ingestion/registry.py), under
+    # the same lock: never two refreshes of one register at once.
+    from backend.ingestion.registry import SOURCES
+    from backend.refresh import RefreshLock
+    lock = RefreshLock()
+    if not lock.acquire():
+        sys.exit("The dashboard is refreshing the data at this moment. Wait until it says\n"
+                 "the update is done, then run this again.")
     results = []
-    for label, module, cls, code, key in SOURCES:
-        say(f"  {label} ...")
-        outcome, secs = run_source(label, module, cls, code, key)
-        results.append((label, outcome))
-        say(f"    {outcome}" + (f"  ({secs:.0f}s)" if secs else ""))
+    try:
+        for s in SOURCES:
+            say(f"  {s.label} ...")
+            outcome, secs = run_source(s.label, s.module, s.cls, s.code, s.key)
+            results.append((s.label, outcome))
+            say(f"    {outcome}" + (f"  ({secs:.0f}s)" if secs else ""))
+    finally:
+        lock.release()
 
     say("\n4. Repatriation risk assessment (convertibility & transfer)")
     from backend.imports.repatriation_sheet import DEFAULT_PATH, import_scores

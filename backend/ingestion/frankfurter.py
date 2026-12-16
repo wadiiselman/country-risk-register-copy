@@ -47,7 +47,7 @@ from __future__ import annotations
 
 import datetime
 import json
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
@@ -72,6 +72,15 @@ TIMEOUT_SECONDS = 300.0
 # Three years of history left it a few days short.
 HISTORY_YEARS = 4
 
+# A DAILY refresh asks for the last weeks only [2026-12-15]. Four years for every
+# market is ~73,000 rows, and re-storing them every day would add a gigabyte in
+# a few months to say the same thing. The table is append-only and each date keeps
+# its newest row, so a short download extends the series exactly as a long one.
+# The whole history is still re-read monthly, which picks up any revision. The
+# window is longer than the monthly cycle, so the two can never leave a hole.
+RECENT_DAYS = 45
+FULL_HISTORY_EVERY_DAYS = 30
+
 
 class NoCurrencyMapping(RuntimeError):
     """The mapping lists no currencies, or names ones Frankfurter will not serve."""
@@ -84,6 +93,32 @@ class FrankfurterIngestor(BaseIngestor):
         super().__init__(source_code=SOURCE_CODE)
         self._cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
         self._missing: Dict[str, List[str]] = {}
+        # Set by the background refresh when the history held is complete.
+        self.recent_only = False
+
+    def history_is_held(self, conn, today: Optional[datetime.date] = None) -> bool:
+        """Does every market already hold its full history, read recently enough?
+
+        False for a market just added to the register: its series would otherwise
+        start six weeks ago and its 36-month depreciation would never be measured.
+        """
+        today = today or datetime.date.today()
+        older_than = (today - datetime.timedelta(days=RECENT_DAYS)).isoformat()
+        read_since = (today - datetime.timedelta(days=FULL_HISTORY_EVERY_DAYS)).isoformat()
+        markets = set(self.get_active_countries(conn))
+        for mapping in self.get_indicator_mappings(conn):
+            expected = markets & set(self._params_of(mapping).get("CurrencyByCountry") or {})
+            held = {r[0] for r in conn.execute(
+                """SELECT DISTINCT qo.country_code
+                   FROM quantitative_observations qo
+                   JOIN ingestion_runs ir ON ir.id = qo.ingestion_run_id
+                   WHERE qo.source_indicator_mapping_id = ?
+                     AND ir.status = 'SUCCESS' AND ir.retrieved_at >= ?
+                     AND qo.as_of_date < ?;""",
+                (mapping["id"], read_since, older_than)).fetchall()}
+            if expected - held:
+                return False
+        return True
 
     @staticmethod
     def _params_of(mapping: Dict[str, Any]) -> Dict[str, Any]:
@@ -151,7 +186,9 @@ class FrankfurterIngestor(BaseIngestor):
 
         currencies = sorted(set(by_country.values()))
         end = datetime.date.today()
-        start = end.replace(year=end.year - HISTORY_YEARS)
+        # 29 February has no anniversary three years in four.
+        start = (end - datetime.timedelta(days=RECENT_DAYS) if self.recent_only
+                 else end - datetime.timedelta(days=round(365.25 * HISTORY_YEARS)))
 
         response = httpx.get(
             RATES_URL,
@@ -175,6 +212,10 @@ class FrankfurterIngestor(BaseIngestor):
         # rather than assumed from the status code.
         returned_currencies = {by_country[iso] for iso in found}
         absent = [c for c in currencies if c not in returned_currencies]
+        if absent and self.recent_only:
+            # No quote in the last weeks is not "not carried": ask for it all.
+            self.recent_only = False
+            return self._fetch(mapping)
         if absent:
             raise NoCurrencyMapping(
                 f"Frankfurter returned no rates for {', '.join(sorted(absent))}. "

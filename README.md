@@ -45,6 +45,9 @@ methodology says is derived is computed in code and tested, never typed by hand.
 - **Data Ingestion Audit** — every source run with its status and raw response, a refresh
   button per source, and one button at the top that refreshes **every** source in turn,
   recalculates the composites and records them against the current quarter.
+- **Background refresh** — opening the dashboard refreshes, in the background, the sources
+  that are due. The dashboard stays usable meanwhile; a line at the top says when the update
+  is done and offers a button to show the new data.
 
 ## Data sources
 

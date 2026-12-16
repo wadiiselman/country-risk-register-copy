@@ -63,7 +63,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
 
-from backend.ingestion.base import BaseIngestor
+from backend.ingestion.base import UNREACHABLE_LIMIT, BaseIngestor, not_answering
 
 SOURCE_CODE = "FRED"
 BASE_URL = "https://api.stlouisfed.org/fred"
@@ -101,6 +101,7 @@ class FredIngestor(BaseIngestor):
         self.api_key = (api_key if api_key is not None
                         else os.environ.get("FRED_API_KEY", ""))
         self._cache: Dict[str, Dict[str, List[Dict[str, Any]]]] = {}
+        self._errors: Dict[str, Dict[str, str]] = {}
         self._missing: Dict[str, List[str]] = {}
 
     # ------------------------------------------------------------- helpers
@@ -152,7 +153,14 @@ class FredIngestor(BaseIngestor):
             params={**params, "api_key": self.api_key, "file_type": "json"},
             timeout=TIMEOUT_SECONDS,
         )
-        response.raise_for_status()
+        if response.is_error:
+            # Not raise_for_status: its message quotes the whole address, and FRED
+            # takes the key IN the address. The message goes to the run log, which
+            # the audit page shows [found 2026-12-15].
+            raise httpx.HTTPStatusError(
+                f"FRED answered HTTP {response.status_code} for {path} "
+                f"{params.get('series_id', '')}".rstrip(),
+                request=httpx.Request("GET", f"{BASE_URL}/{path}"), response=response)
         return response.json()
 
     # -------------------------------------------------------------- parse
@@ -229,27 +237,49 @@ class FredIngestor(BaseIngestor):
             )
         scale = float(params.get("ValueScale", 1))
 
+        # One series per market, so one failing series costs ONE market. It used to
+        # end the whole fetch uncached, and the next market started again from the
+        # first: on 2026-12-15 a single HTTP 500 for Algeria cost every market's
+        # figures and two hours of asking. What could not be read is remembered and
+        # raised for that market alone; its earlier data stands.
         found: Dict[str, List[Dict[str, Any]]] = {}
+        errors: Dict[str, str] = {}
+        down = 0
         for iso, series_id in by_country.items():
-            meta = self._get("series", series_id=series_id)
-            series = (meta.get("seriess") or [{}])[0]
-            last_updated = series.get("last_updated")
-
-            payload = self._get("series/observations", series_id=series_id,
-                                observation_start=OBSERVATION_START)
-            rows = self.parse_observations(
-                payload, last_updated, series.get("frequency_short", "A"), scale)
+            if down >= UNREACHABLE_LIMIT:
+                errors[iso] = f"not asked: FRED had not answered {down} times in a row"
+                continue
+            try:
+                rows = self._read_series(series_id, scale)
+                down = 0
+            except (httpx.HTTPError, ValueError) as error:
+                errors[iso] = f"{series_id}: {type(error).__name__}: {error}"
+                down = down + 1 if not_answering(error) else 0
+                continue
             if rows:
                 found[iso] = rows
 
         self._cache[mapping["id"]] = found
+        self._errors[mapping["id"]] = errors
         self._missing[mapping["id"]] = [c for c in by_country if c not in found]
+
+    def _read_series(self, series_id: str, scale: float) -> List[Dict[str, Any]]:
+        """One market's series: its metadata, then its values."""
+        meta = self._get("series", series_id=series_id)
+        series = (meta.get("seriess") or [{}])[0]
+        payload = self._get("series/observations", series_id=series_id,
+                            observation_start=OBSERVATION_START)
+        return self.parse_observations(payload, series.get("last_updated"),
+                                       series.get("frequency_short", "A"), scale)
 
     def fetch_and_parse(self, country_code: str,
                         mapping: Dict[str, Any]) -> Tuple[List[Dict[str, Any]], str]:
         if mapping["id"] not in self._cache:
             self._fetch(mapping)
 
+        failed = self._errors.get(mapping["id"], {}).get(country_code)
+        if failed:
+            raise RuntimeError(failed)       # counted and logged as this market's
         rows = self._cache[mapping["id"]].get(country_code)
         if not rows:
             # Expected for most countries: a FRED series has to be named for

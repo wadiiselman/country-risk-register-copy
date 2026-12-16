@@ -27,8 +27,9 @@ What it does, in order:
   7. starts Streamlit and opens exactly one browser tab.
 
 Deliberately not here: any data ingestion. Starting the dashboard must never
-wait on eleven sources or fail because one of them is down. Refreshing data is
-a button on the Data Ingestion Audit page, and run_setup.py for a first load.
+wait on the sources or fail because one of them is down. The dashboard itself
+starts a refresh of whatever is due, in the background, once a browser tab is
+open (backend/refresh.py); run_setup.py does the first load.
 """
 from __future__ import annotations
 
@@ -326,6 +327,9 @@ def start() -> subprocess.Popen:
     say(f"  Address: {URL}")
     say("  It opens in your browser by itself. The first load takes a few")
     say("  seconds because it reads every market.")
+    say()
+    say("  Sources that are due are refreshed in the background: you can")
+    say("  work meanwhile, and the page says when the update is done.")
     say()
     say("  KEEP THIS WINDOW OPEN while you use the dashboard.")
     say("  To stop it: close this window, or press Ctrl+C here.")

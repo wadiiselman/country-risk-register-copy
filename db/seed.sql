@@ -1827,6 +1827,15 @@ UPDATE data_sources SET refresh_expected_days = 120
  WHERE code IN ('WORLD_BANK', 'WORLD_BANK_WGI', 'IMF_DATAMAPPER');
 -- Links rot slowly; once a quarter is enough to catch it within the quarter.
 UPDATE data_sources SET refresh_expected_days = 90 WHERE code = 'SOURCE_LINK_CHECK';
+-- refresh_every_days: how often the background refresh runs a source when the
+-- dashboard is opened [user, 2026-12-15]. Ratings and exchange rates can move any
+-- day; the weekly group publishes monthly or quarterly; the monthly group is annual.
+UPDATE data_sources SET refresh_every_days = 1
+ WHERE code IN ('TRADING_ECONOMICS', 'WIKIPEDIA', 'FRANKFURTER');
+UPDATE data_sources SET refresh_every_days = 7
+ WHERE code IN ('OXFORD_ECONOMICS', 'FRED', 'IMF_IL', 'IMF_ER', 'TRADING_ECONOMICS_MACRO');
+UPDATE data_sources SET refresh_every_days = 30
+ WHERE code IN ('WORLD_BANK', 'WORLD_BANK_WGI', 'IMF_DATAMAPPER');
 -- retired_on: the source is gone and is no longer run. Its observations stay.
 --   THEGLOBALECONOMY: every rating page answers HTTP 410 Gone since 2026-12.
 --   WORLD_BANK_WGI_GLOBAL: the percentile experiment removed on 2026-09-17

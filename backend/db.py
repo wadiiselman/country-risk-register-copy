@@ -74,7 +74,9 @@ def connect(db_path: Optional[str] = None) -> _Connection:
     # busy_timeout makes a concurrent writer wait rather than raise
     # "database is locked" immediately.
     conn.execute("PRAGMA journal_mode = WAL")
-    conn.execute("PRAGMA busy_timeout = 5000")
+    # Thirty seconds [2026-12-15]: the background refresh now writes while an
+    # analyst works, so a save must wait its turn rather than be refused.
+    conn.execute("PRAGMA busy_timeout = 30000")
     conn.execute("PRAGMA synchronous = NORMAL")
     return conn
 

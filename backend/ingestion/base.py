@@ -1,8 +1,40 @@
 from abc import ABC, abstractmethod
 import datetime
+import os
 import traceback
 from typing import Dict, Any, List, Optional
+
+import httpx
+import requests
+
 from backend.db import get_db_connection
+
+# How many unanswered requests in a row before a series is given up for this run.
+UNREACHABLE_LIMIT = 3
+
+
+def not_answering(error: Exception) -> bool:
+    """Is the SOURCE down, as opposed to having nothing for this market?
+
+    A timeout, a refused connection or a server error (HTTP 5xx). A 404 is about
+    one market's page, and the next market must still be asked.
+    """
+    if isinstance(error, (httpx.TransportError, ConnectionError, TimeoutError,
+                          requests.ConnectionError, requests.Timeout)):
+        return True
+    status = getattr(getattr(error, "response", None), "status_code", None)
+    return isinstance(status, int) and status >= 500
+
+
+def without_keys(text: Optional[str]) -> Optional[str]:
+    """The text with any API key of ours blanked. The run log is shown on screen
+    and travels with the database; no error message may carry a key into it."""
+    if not text:
+        return text
+    for name, value in os.environ.items():
+        if name.endswith("_API_KEY") and len(value) >= 8:
+            text = text.replace(value, f"[{name}]")
+    return text
 
 
 def is_future_period(as_of_date: Optional[str],
@@ -63,7 +95,7 @@ class BaseIngestor(ABC):
                 SET status = ?, raw_payload_ref = COALESCE(?, raw_payload_ref)
                 WHERE id = ?;
                 """,
-                (status, raw_payload, run_id)
+                (status, without_keys(raw_payload), run_id)
             )
             conn.commit()
 
@@ -125,7 +157,19 @@ class BaseIngestor(ABC):
             attempts = 0
             failures = 0
             for mapping in mappings:
+                unreachable = 0
                 for country_code in countries:
+                    # A source that has stopped answering is not asked again for
+                    # every remaining market: at a five-minute timeout that is
+                    # hours, and the background refresh waits for its turn behind
+                    # it [2026-12-15]. The next series still gets its chance.
+                    if unreachable >= UNREACHABLE_LIMIT:
+                        note = (f"Mapping: {mapping['indicator_code']}: no answer "
+                                f"{unreachable} times in a row; the remaining markets "
+                                "were not asked.")
+                        raw_responses.append(note)
+                        print(note)
+                        break
                     attempts += 1
                     try:
                         # Fetch and parse implementation from child class
@@ -172,8 +216,10 @@ class BaseIngestor(ABC):
                                     )
                             conn.commit()
                             total_inserted += len(observations)
+                        unreachable = 0
                     except Exception as e:
                         failures += 1
+                        unreachable = unreachable + 1 if not_answering(e) else 0
                         raw_responses.append(f"Mapping: {mapping['indicator_code']}, Country: {country_code}\nERROR {e}")
                         print(f"Error fetching data for {country_code} ({mapping['indicator_code']}): {e}")
                         traceback.print_exc()

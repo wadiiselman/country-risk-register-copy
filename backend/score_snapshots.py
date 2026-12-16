@@ -70,26 +70,76 @@ def _inputs_json(record: Dict[str, Any]) -> str:
 
 def record_snapshot(conn, version: str, gathered: Dict[str, Dict[str, Any]],
                     today: Optional[datetime.date] = None,
-                    configuration: str = DEFAULT_CONFIGURATION) -> str:
-    """Append one row per market for a calculation just made. Returns its stamp."""
+                    configuration: str = DEFAULT_CONFIGURATION,
+                    only_if_changed: bool = False) -> Optional[str]:
+    """Append one row per market for a calculation just made. Returns its stamp.
+
+    `only_if_changed` is what a refresh passes [2026-12-15]: refreshes now happen
+    every day, and Signals compares the newest snapshot with the one before it.
+    Recording a calculation identical to the last one would replace a real
+    "before" with a copy of "after" and the alert would vanish overnight.
+    Returns None when nothing was recorded.
+    """
     today = today or datetime.date.today()
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
     quarter = recent_quarters(today, 1)[0]
     trends = trend_for_all(conn, version, gathered, today)
+    new: List[Dict[str, Any]] = []
     for iso, record in gathered.items():
         row = _snapshot(iso, quarter, version, record, record)
         trend = trends.get(iso) or {}
-        config = record.get("configuration") or configuration
+        new.append({**{f: row.get(f) for f in SNAPSHOT_FIELDS},
+                    "country_code": iso,
+                    "band": band_for(conn, version, row["composite"]),
+                    "appetite_tier": trend.get("appetite_tier"),
+                    "trend": trend.get("trend"),
+                    "configuration": record.get("configuration") or configuration,
+                    "inputs": _inputs_json(record)})
+    if only_if_changed:
+        stamps = snapshot_stamps(conn, version)
+        if stamps and not _differs(read_snapshot(conn, version, stamps[0]), new):
+            return None
+    for row in new:
         conn.execute(
             f"""INSERT INTO score_snapshots
                 (snapshot_at, methodology_version, country_code, band, appetite_tier,
                  trend, configuration, inputs, {", ".join(SNAPSHOT_FIELDS)})
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, {", ".join("?" for _ in SNAPSHOT_FIELDS)});""",
-            (stamp, version, iso, band_for(conn, version, row["composite"]),
-             trend.get("appetite_tier"), trend.get("trend"), config,
-             _inputs_json(record), *[row.get(f) for f in SNAPSHOT_FIELDS]))
+            (stamp, version, row["country_code"], row["band"], row["appetite_tier"],
+             row["trend"], row["configuration"], row["inputs"],
+             *[row[f] for f in SNAPSHOT_FIELDS]))
     conn.commit()
     return stamp
+
+
+def _differs(before: Dict[str, Dict[str, Any]], after: List[Dict[str, Any]]) -> bool:
+    """Did any market's score, or anything a score is read from, move?
+
+    `inputs` is compared on its SCORES only: it also carries each figure's date
+    and figures that score nothing, which move daily without meaning anything.
+    The two depreciations count through their scores too. Frankfurter restates the
+    latest weeks' rates by a hair every few days (checked 2026-12-15: 30 markets,
+    almost all in the second decimal), which is not a development in any country.
+    """
+    def scores(text):
+        return (json.loads(text) if text else {}).get("scores")
+
+    def same(a, b):
+        if isinstance(a, (int, float)) and isinstance(b, (int, float)):
+            return abs(a - b) < 1e-9
+        return a == b
+
+    if set(before) != {r["country_code"] for r in after}:
+        return True
+    for row in after:
+        old = before[row["country_code"]]
+        if any(not same(old.get(k), row[k]) for k in
+               (*SNAPSHOT_FIELDS, "band", "appetite_tier", "trend", "configuration")
+               if k not in ("depreciation_3m", "depreciation_36m")):
+            return True
+        if scores(old.get("inputs")) != json.loads(json.dumps(scores(row["inputs"]))):
+            return True
+    return False
 
 
 def snapshot_stamps(conn, version: str) -> List[str]:

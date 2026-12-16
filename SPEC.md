@@ -179,8 +179,14 @@ as expected failures. Any test reported as *failed* is a real problem.
 - **Refresh data**: the **Refresh all sources and recalculate** button at the top of the
   Data Ingestion Audit page runs every source in turn, recalculates the composites and
   records them against the current quarter. The same thing from a terminal is
-  `python run_setup.py`; a single source is one ingestion command, or its Run button.
-  Monthly is enough for most sources; Frankfurter is daily.
+  `python -m backend.refresh --all`; a single source is one ingestion command, or its Run
+  button.
+- **Automatic refresh**: opening the dashboard starts, in the background, a refresh of the
+  sources that are due — `refresh_every_days` per source in `db/seed.sql`: ratings and daily
+  exchange rates every day, most others weekly, annual sources monthly. Nothing on screen
+  waits for it: the page keeps its figures until **Update the page** is pressed. Only one
+  refresh runs at a time, and one that is interrupted carries on at the next opening. To
+  switch it off, set `AUTO_REFRESH=off` in `.env`.
 - **Refresh before a quarter ends.** Whatever was last calculated inside a quarter is what
   the register keeps as that quarter's history — a closed quarter is never recomputed. The
   History page counts down to the quarter end and turns red in the last fortnight.

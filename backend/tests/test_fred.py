@@ -356,3 +356,64 @@ class TestLatestMeasured:
         series = derive_series(res, imp)
         assert latest_measured(series)["as_of_date"] == "2023-12-31"
         assert series[-1]["as_of_date"] == "2025-12-31"
+
+
+def test_an_error_names_the_series_and_never_the_key(monkeypatch):
+    import httpx
+    import pytest as _pytest
+    from backend.ingestion import fred
+    monkeypatch.setattr(fred.httpx, "get", lambda *a, **k: httpx.Response(
+        500, request=httpx.Request("GET", "https://x.test/?api_key=SECRETKEY")))
+    ingestor = fred.FredIngestor(api_key="SECRETKEY")
+    with _pytest.raises(httpx.HTTPStatusError) as caught:
+        ingestor._get("series", series_id="TUNBMUSD")
+    assert "TUNBMUSD" in str(caught.value) and "SECRETKEY" not in str(caught.value)
+
+
+def _fred_with(answers, markets):
+    """An ingestor whose series answer as given: rows, or an exception to raise."""
+    import json
+    from backend.ingestion import fred
+    ingestor = fred.FredIngestor(api_key="x")
+    asked = []
+
+    def read(series_id, scale):
+        asked.append(series_id)
+        answer = answers(series_id)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+    ingestor._read_series = read
+    mapping = {"id": "m", "indicator_code": "I", "source_params": json.dumps(
+        {"SeriesByCountry": {iso: f"{iso}S" for iso in markets}})}
+    return ingestor, mapping, asked
+
+
+ROW = [{"as_of_date": "2024-12-31", "value": 1.0, "is_forecast": 0, "source_vintage": "v"}]
+
+
+def _server_error():
+    import httpx
+    return httpx.HTTPStatusError("HTTP 500", request=httpx.Request("GET", "https://x.test"),
+                                 response=httpx.Response(500))
+
+
+def test_one_failing_series_costs_one_market():
+    import pytest as _pytest
+    ingestor, mapping, asked = _fred_with(
+        lambda s: _server_error() if s == "DZAS" else ROW, ["AGO", "DZA", "TUN"])
+    assert ingestor.fetch_and_parse("AGO", mapping)[0] == ROW
+    with _pytest.raises(RuntimeError, match="DZAS"):
+        ingestor.fetch_and_parse("DZA", mapping)
+    assert ingestor.fetch_and_parse("TUN", mapping)[0] == ROW
+    assert asked == ["AGOS", "DZAS", "TUNS"], "every series is asked exactly once"
+
+
+def test_when_fred_is_down_it_is_not_asked_for_every_market():
+    markets = [f"M{n:02d}" for n in range(20)]
+    ingestor, mapping, asked = _fred_with(lambda s: _server_error(), markets)
+    import pytest as _pytest
+    for iso in markets:
+        with _pytest.raises(RuntimeError):
+            ingestor.fetch_and_parse(iso, mapping)
+    assert len(asked) == 3

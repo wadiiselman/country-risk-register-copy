@@ -144,8 +144,8 @@ def test_seed_sets_a_threshold_for_every_live_source(seeded_db):
     live_without = [c for c, d, r in rows if r is None and d is None]
     # Sources that have no ingestor of their own (the workbook) may carry none;
     # every source an ingestor runs must.
-    from run_setup import SOURCES
-    run_codes = {s[3] for s in SOURCES}
+    from backend.ingestion.registry import SOURCES
+    run_codes = {s.code for s in SOURCES}
     assert not (run_codes & set(live_without)), live_without
 
 
@@ -156,11 +156,11 @@ def test_seed_retires_theglobaleconomy(seeded_db):
 
 
 def test_no_retired_source_is_still_run(seeded_db):
-    from run_setup import SOURCES
+    from backend.ingestion.registry import SOURCES
     retired = {c for (c,) in seeded_db.execute(
         "SELECT code FROM data_sources WHERE retired_on IS NOT NULL")}
     assert retired, "the seed retires at least TheGlobalEconomy"
-    assert not (retired & {s[3] for s in SOURCES})
+    assert not (retired & {s.code for s in SOURCES})
 
 
 def test_nulls_read_through_pandas_are_not_values():
